@@ -722,6 +722,8 @@ class Manager:
     def restart(self, sid: str) -> None:
         """Start a stopped or paused helper again, by hand."""
         with self._lock:
+            if self._down:
+                raise ValueError("decompdecomp is quitting")
             s = self.sessions.get(sid)
             if s is None:
                 raise ValueError("no such helper")
