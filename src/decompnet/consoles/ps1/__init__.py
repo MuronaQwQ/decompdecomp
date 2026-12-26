@@ -106,7 +106,12 @@ class PlayStation(Console):
         if loaded is not None:
             info["program"] = path.replace("\\", "/")
         picked = Picked(self.id, program, "game.exe", info, False)
-        main = (info["load"], info["load"] + info["size"] - exe.HEADER)
+        # trailing zeros at the end of a PS-X EXE can be alignment padding where an overlay loads; leave them out
+        # while keeping 4-byte alignment (and keeping the whole range if the body is all zeros)
+        body = program[exe.HEADER:]
+        used = len(body.rstrip(b"\0"))
+        used = min((used + 3) & ~3, len(body)) if used else len(body)
+        main = (info["load"], info["load"] + used)
         try:
             picked.overlays = overlays.find(image, boot, main, self.ram)
         except (RomError, struct.error, IndexError):  # an odd disc: the program alone still works

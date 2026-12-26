@@ -79,6 +79,61 @@ def test_a_loader_on_the_disc_leads_to_the_program_it_loads():
     assert PS1.read_game(plain).data == game and "program" not in PS1.read_game(plain).info
 
 
+def _code_bytes(size: int) -> bytes:
+    """Fake PS1 code of roughly `size` bytes with valid frame and return marks every 28 bytes."""
+    function = struct.pack("<7I", 0x27BDFFE0, 0xAFBF0018, 0x0C000000, 0x00000000, 0x8FBF0018, 0x03E00008, 0x27BD0020)
+    return function * (size // len(function))
+
+
+def test_a_full_game_referencing_a_demo_is_not_replaced():
+    """A full PS1 game whose boot program mentions a bonus demo .EXE (smaller or larger than the game itself) must
+    stay on the boot program instead of switching to the demo."""
+    boot_body = _code_bytes(exe.LOADER_CODE_MAX + 0x4000) + b"cdrom:\\BONUS\\DEMO.EXE;1\0"
+    boot = _exe(boot_body.ljust(0x18000, b"\0"))
+    smaller_demo = _exe(_code_bytes(exe.LOADER_CODE_MAX + 0x1000))
+    larger_demo = _exe(_code_bytes(exe.LOADER_CODE_MAX + 0x10000))
+    for demo_exe in (smaller_demo, larger_demo):
+        disc = _iso({"SYSTEM.CNF": b"BOOT = cdrom:\\SLUS_123.45;1\r\n", "SLUS_123.45": boot,
+                     "DEMO.EXE": demo_exe})
+        picked = PS1.read_game(disc)
+        assert picked.data == boot and "program" not in picked.info
+
+    # Even when a game's code fits under LOADER_CODE_MAX, a similarly sized demo must not replace it.
+    small_boot = _exe(_code_bytes(0xA000) + b"cdrom:\\DEMO.EXE;1\0")
+    similar_demo = _exe(_code_bytes(0xB000))
+    disc = _iso({"SYSTEM.CNF": b"BOOT = cdrom:\\SLUS_123.45;1\r\n", "SLUS_123.45": small_boot, "DEMO.EXE": similar_demo})
+    assert PS1.read_game(disc).data == small_boot
+
+
+def test_a_splash_loader_with_a_big_picture_leads_to_the_game():
+    """A splash-screen loader can be bigger overall than the game it boots because of its picture, but its own code
+    is tiny compared to the game's."""
+    picture = struct.pack("<3I", 0x80008000, 0x6F726463, 0x10101010) * 16000  # ~192 KiB of non-code pixels
+    loader = _exe(picture + _code_bytes(0x4000) + b"cdrom:\\GAME.EXE;1\0")
+    game = _exe(_code_bytes(0x18000))  # smaller total than the splash loader, far more code
+    assert len(loader) > len(game)
+    disc = _iso({"SYSTEM.CNF": b"BOOT = cdrom:\\SLUS_123.45;1\r\n", "SLUS_123.45": loader, "GAME.EXE": game})
+    picked = PS1.read_game(disc)
+    assert picked.data == game and picked.info["program"] == "GAME.EXE"
+
+
+def test_an_overlay_in_the_programs_trailing_zero_padding_is_kept():
+    """A PS-X EXE can end with zero padding running past the start of an overlay's load address. Leaving trailing
+    zeros out of the occupied range keeps that overlay while still rejecting one that overlaps non-zero bytes."""
+    # Last non-zero byte sits at load + 0x1001; 4-byte alignment rounds occupied end up to load + 0x1004.
+    used_body = bytearray(0x1002)
+    used_body[0x1001] = 1
+    body = bytes(used_body).ljust(0x10000, b"\0")
+    main_exe = _exe(body, load=0x80010000)  # occupied up to 0x80011004, zero-padded to 0x80020000
+    pad_overlay = _overlay(0x8001F000, 40)  # starts inside the trailing zero padding
+    overlap_overlay = _overlay(0x80011000, 40)  # overlaps the last non-zero 4-byte word
+    filler = bytes(range(256)) * 512
+    disc = _iso({"SYSTEM.CNF": b"BOOT = cdrom:\\MAIN.EXE;1\r\n", "MAIN.EXE": main_exe,
+                 "AREAS.DAT": filler + pad_overlay + filler + overlap_overlay + filler})
+    picked = PS1.read_game(disc)
+    assert [(o[0], o[2]) for o in picked.overlays] == [(f"areas_{len(filler):x}", 0x8001F000)]
+
+
 def test_the_code_is_found_where_its_returns_and_frames_are(tmp_path):
     """splat takes the first run of 33 varied instructions it can read for the start of the code: on a program that
     is mostly a picture (16-bit pixels read as loads) it put the code in the picture, and found one function. When
