@@ -218,8 +218,8 @@ class _TreeLock:
                 self._cond.notify_all()
 
     def shared_here(self) -> bool:
-        """Whether this thread holds it, but not exclusively: it can't take it so then."""
-        return self._writer != threading.get_ident() and bool(getattr(self._mine, "depth", 0))
+        """Whether this thread holds a shared lock on the tree (including inside exclusive())."""
+        return bool(getattr(self._mine, "depth", 0))
 
     @contextmanager
     def exclusive(self):
@@ -636,6 +636,10 @@ class ForkEngine:
             return None  # not set up yet: Setup says so
         with self._preflight_locks[proj["id"]]:
             self._preflighted.add(proj["id"])
+            if fp.linkable() and self._link_trial_path(fp).is_file():
+                with self._tree(proj).exclusive(), self._build_locks[proj["id"]]:
+                    if self._restore_link_trial(fp):
+                        log(f"{slug}: restored configure.py from an interrupted link trial")
             why = fp.build_problem()
             if why is not None and (fp.root / "objdiff.json").exists():
                 log(f"{slug}: {why}; running its setup's configure step again")
@@ -798,10 +802,6 @@ class ForkEngine:
                 self._build_all(proj, copy)
                 copy.copy_built()
         return proj, copy, cfg
-
-    def _save_cfg(self, proj, cfg: dict) -> None:
-        with self.net.store.tx() as db:
-            db.execute("UPDATE projects SET config=? WHERE id=?", (json.dumps(cfg), proj["id"]))
 
     def _update_cfg(self, proj, change) -> dict:
         """Change a project's config inside one transaction so concurrent updates (such as answering a suggestion
@@ -1366,8 +1366,19 @@ class ForkEngine:
         if not (fp.root / "objdiff.json").exists():
             raise NetworkError("no objdiff.json yet. The project's build creates it (often `python configure.py` "
                                "or `make`); see its README")
+        def prepare_check(c: dict) -> None:
+            c["ready"] = True
+            # "Check again" retries files that failed to link for temporary reasons (e.g. full disk).
+            c.pop("link_failed", None)
+            c.pop("link_failed_keys", None)
+            c.pop("link_cursor", None)
+
         cfg["ready"] = True
-        self._update_cfg(proj, lambda c: c.__setitem__("ready", True))
+        self._update_cfg(proj, prepare_check)
+        if fp.linkable() and self._link_trial_path(fp).is_file():
+            with self._tree(proj).exclusive(), self._build_locks[proj["id"]]:
+                if self._restore_link_trial(fp):
+                    log("restored configure.py from an interrupted link trial")
         if build:
             log("building what changed since the last build")
             failed: list[str] = []
@@ -1563,46 +1574,18 @@ class ForkEngine:
         return bool(tc or td) and int(m.get("matched_code") or 0) == tc and int(m.get("matched_data") or 0) == td
 
     @staticmethod
-    def _section_sig(items: list[datadiff.Item] | None) -> tuple | None:
-        """Canonical non-padding content of a data section, independent of symbol boundary splits."""
-        if items is None:
-            return None
-        real = [i for i in items if not datadiff._padding(i)]
-        if not real:
-            return ()
-        if all(i.data is None for i in real):
-            return ("bss", sum(i.size for i in real))
-        buf = bytearray()
-        for i in real:
-            if i.data is None:
-                buf += b"\0" * i.size
-            else:
-                chunk = bytearray(i.data)
-                for at in i.pointers:
-                    if 0 <= at <= len(chunk) - 4:
-                        chunk[at:at + 4] = b"PTR!"
-                buf += chunk
-        return ("data", bytes(buf))
-
-    @classmethod
-    def _data_mismatch(cls, unit) -> list[str]:
-        """Data section names where `unit.base` has unassigned or mismatched data next to `unit.target`.
-        Returns [] when both objects agree, or when either file is missing or not an ELF (e.g. COFF)."""
+    def _data_mismatch(unit) -> list[str]:
+        """Data section names that `unit.base` emits but `unit.target` does not have (unassigned non-padding data).
+        Returns [] when none exist, or when either file is missing or not an ELF (e.g. COFF).
+        Byte/padding/size differences in sections present in `unit.target` are left to `fp.verify()`."""
         if unit.target is None or not unit.target.exists() or unit.base is None or not unit.base.exists():
             return []
         try:
             sections = datadiff.compare(unit.target, unit.base)
         except (ELFError, OSError):
             return []
-        bad = []
-        for sec in sections:
-            orig_sig = cls._section_sig(sec.original)
-            mine_sig = cls._section_sig(sec.yours)
-            if not orig_sig and not mine_sig:
-                continue
-            if orig_sig != mine_sig:
-                bad.append(sec.name)
-        return bad
+        return [sec.name for sec in sections
+                if not sec.original and any(not datadiff._padding(i) for i in (sec.yours or ()))]
 
     def _unit_data_mismatch(self, fp: ForkProject, name: str) -> list[str]:
         try:
@@ -1612,17 +1595,17 @@ class ForkEngine:
         return self._data_mismatch(unit)
 
     def _baseline_suspects(self, fp: ForkProject, limit: int = 5) -> list[str]:
-        """Linked (Matching) source files whose compiled object has unassigned or mismatched data."""
+        """Linked (complete in the active version) source files whose compiled object has unassigned data."""
+        seen: set[str] = set()
         out = []
-        for src, (state, _, _) in sorted(fp.link_states().items()):
-            if state != "Matching" and not state.startswith("MatchingFor("):
+        for u in sorted(fp.units(), key=lambda u: u.source or u.name):
+            if not u.complete or not u.source or u.source in seen:
                 continue
-            for u in fp.units_for(src):
-                if secs := self._data_mismatch(u):
-                    out.append(f"{src} ({', '.join(secs)})")
+            if secs := self._data_mismatch(u):
+                seen.add(u.source)
+                out.append(f"{u.source} ({', '.join(secs)})")
+                if len(out) >= limit:
                     break
-            if len(out) >= limit:
-                break
         return out
 
     def _set_baseline_broken(self, proj, why: str | None) -> None:
@@ -1633,12 +1616,45 @@ class ForkEngine:
                 c.pop("baseline_broken", None)
         self._update_cfg(proj, change)
 
+    def _broken_baseline_msg(self, fp: ForkProject, out: str) -> str:
+        suspects = self._baseline_suspects(fp)
+        hint = (f" Check linked unit(s) with unassigned data: {', '.join(suspects)}." if suspects else "")
+        return ("the project's checksum check fails before linking anything, so nothing was linked."
+                f"{hint}\n{_tail(out)}")
+
+    def _recheck_baseline(self, proj, fp: ForkProject) -> dict | None:
+        """Re-verify a previously broken baseline; clears it on pass, or updates it and returns an error result."""
+        ok, out = fp.verify()
+        if ok:
+            self._set_baseline_broken(proj, None)
+            return None
+        why = self._broken_baseline_msg(fp, out)
+        self._set_baseline_broken(proj, why)
+        return {"linked": [], "failed": {}, "error": why}
+
     def _baseline_error(self, proj, fp: ForkProject, out: str) -> str:
         suspects = self._baseline_suspects(fp)
-        hint = (f" Check linked unit(s) with unassigned or mismatched data: {', '.join(suspects)}."
-                if suspects else "")
+        hint = (f" Check linked unit(s) with unassigned data: {', '.join(suspects)}." if suspects else "")
         self._set_baseline_broken(proj, f"the project does not build identically as it is.{hint}\n{_tail(out)}")
         return f"the project does not build identically even without your change.{hint}\n{_tail(out)}"
+
+    @staticmethod
+    def _link_trial_path(fp: ForkProject) -> Path:
+        return fp.root / STATE / "configure.py.link-trial"
+
+    @classmethod
+    def _restore_link_trial(cls, fp: ForkProject) -> bool:
+        """If an abrupt quit left a link trial's backup behind, restore configure.py from it and remove it."""
+        backup = cls._link_trial_path(fp)
+        if not backup.is_file():
+            return False
+        conf = fp.root / "configure.py"
+        data = backup.read_bytes()
+        tmp = conf.with_name(f".{conf.name}.restore.tmp")
+        tmp.write_bytes(data)
+        os.replace(tmp, conf)
+        backup.unlink(missing_ok=True)
+        return True
 
     @staticmethod
     def _file_stamp(path: Path | None) -> tuple[int, int] | None:
@@ -1707,41 +1723,50 @@ class ForkEngine:
         if not fp.linkable():
             return {"linked": [], "failed": {}, "note": "this project has no link step decompdecomp knows (dtk-template)"}
         with self._tree(proj).exclusive(), self._build_locks[proj["id"]]:
+            if self._restore_link_trial(fp):
+                log("restored configure.py from an interrupted link trial")
             fp.build_all()
             rep = fp.report()
             all_todo = self.link_candidates(proj, fp, rep)
             states = fp.link_states()
+            cfg = self.get(slug)[2]
             if not all_todo:
                 self._remember_link_failures(proj, [], {}, states=states)
+                if cfg.get("baseline_broken") and (err := self._recheck_baseline(proj, fp)):
+                    return err
                 return {"linked": [], "failed": {}}
-            cfg = self.get(slug)[2]
             splits_entries = self._splits_entries(fp, cfg)
             keys = {src: self._link_key(fp, src, splits_entries) for src in all_todo}
             prev_keys = cfg.get("link_failed_keys") or {}
             fresh = [src for src in all_todo if prev_keys.get(src) != keys[src]]
             if not fresh:
                 self._remember_link_failures(proj, [], {}, states=states)
+                if cfg.get("baseline_broken") and (err := self._recheck_baseline(proj, fp)):
+                    return err
                 return {"linked": [], "failed": {}, "skipped": len(all_todo)}
 
             conf = fp.root / "configure.py"
+            raw_original = conf.read_bytes()
             original = conf.read_text(errors="replace", encoding="utf-8")
             ok, out = fp.verify()
             if not ok:
-                suspects = self._baseline_suspects(fp)
-                hint = (f" Check linked unit(s) with unassigned or mismatched data: {', '.join(suspects)}."
-                        if suspects else "")
-                why = ("the project's checksum check fails before linking anything, so nothing was linked."
-                       f"{hint}\n{_tail(out)}")
+                why = self._broken_baseline_msg(fp, out)
                 self._set_baseline_broken(proj, why)
                 return {"linked": [], "failed": {}, "error": why}
             self._set_baseline_broken(proj, None)
 
+            backup = self._link_trial_path(fp)
             conf_dirty = False
             committed = False
 
             def build_with(sources: list[str]) -> tuple[bool, str]:
                 nonlocal conf_dirty
-                conf_dirty = True
+                if not conf_dirty:
+                    backup.parent.mkdir(parents=True, exist_ok=True)
+                    tmp = backup.with_name(f"{backup.name}.tmp")
+                    tmp.write_bytes(raw_original)
+                    os.replace(tmp, backup)
+                    conf_dirty = True
                 conf.write_text(fp.marked_matching(original, sources, cfg.get("version")), encoding="utf-8")
                 return fp.verify()
 
@@ -1750,9 +1775,12 @@ class ForkEngine:
             failed: dict[str, str] = {}
             next_cursor = ""
             try:
-                ok, out = build_with(fresh)
+                # Always try all candidates together first (some files only link alongside another file).
+                ok, out = build_with(all_todo)
                 if ok:
-                    linked = fresh
+                    linked = all_todo
+                elif len(all_todo) == 1:
+                    failed[all_todo[0]] = _tail(out)
                 else:  # one at a time, so one file that doesn't link keeps none of the others out
                     if len(fresh) > self.LINK_BATCH:
                         cursor = cfg.get("link_cursor") or ""
@@ -1768,7 +1796,7 @@ class ForkEngine:
                             linked.append(src)
                         else:
                             failed[src] = _tail(out)
-                    if linked:
+                    if linked and len(batch) > 1:
                         ok, out = build_with(linked)
                         if not ok:
                             linked = []
@@ -1786,8 +1814,13 @@ class ForkEngine:
                 self._remember_link_failures(proj, linked, failed, failed_keys=failed_keys,
                                              states=states, cursor=next_cursor)
             finally:
-                if not committed and conf_dirty:
-                    conf.write_text(original, encoding="utf-8")
+                if committed:
+                    backup.unlink(missing_ok=True)
+                elif conf_dirty:
+                    tmp_restore = conf.with_name(f".{conf.name}.restore.tmp")
+                    tmp_restore.write_bytes(raw_original)
+                    os.replace(tmp_restore, conf)
+                    backup.unlink(missing_ok=True)
                     try:
                         fp.verify()
                     except Exception:
@@ -1877,14 +1910,16 @@ class ForkEngine:
         cursor: str | None = None,
     ) -> None:
         def change(cfg: dict) -> None:
-            known = dict(cfg.get("link_failed") or {})
-            known_keys = dict(cfg.get("link_failed_keys") or {})
-            for src in linked:
-                known.pop(src, None)
-                known_keys.pop(src, None)
-            known.update(failed)
-            if failed_keys:
-                known_keys.update(failed_keys)
+            if linked:
+                # A newly linked file may unblock older failures, so keep only what failed in this round.
+                known = dict(failed)
+                known_keys = dict(failed_keys or {})
+            else:
+                known = dict(cfg.get("link_failed") or {})
+                known_keys = dict(cfg.get("link_failed_keys") or {})
+                known.update(failed)
+                if failed_keys:
+                    known_keys.update(failed_keys)
             if states is not None:
                 for src in list(known):
                     if states.get(src, ("",))[0] != "NonMatching":
@@ -4126,7 +4161,8 @@ class ForkEngine:
         held = self._hold_for_try(slug, function, agent)  # a function nobody holds is held only while it's tried
         try:
             # Always exclusive: set_file_compiler edits a shared project config file.
-            with self._tree(proj).exclusive(), self._unit_lock(proj, unit.name):
+            # Also hold shared() so work() called mid-try won't refresh the working copy.
+            with self._tree(proj).exclusive(), self._tree(proj).shared(), self._unit_lock(proj, unit.name):
                 try:
                     # what matches with the file's own compiler, measured before it changes: what every try must keep
                     self._baseline(proj, fp, unit, (fp.root / unit.source).read_text(errors="replace", encoding="utf-8"))
@@ -4200,7 +4236,8 @@ class ForkEngine:
         held = self._hold_for_try(slug, function, agent)
         try:
             # Always exclusive: set_file_flags edits a shared project config file.
-            with self._tree(proj).exclusive(), self._unit_lock(proj, unit.name):
+            # Also hold shared() so work() called mid-try won't refresh the working copy.
+            with self._tree(proj).exclusive(), self._tree(proj).shared(), self._unit_lock(proj, unit.name):
                 try:
                     self._baseline(proj, fp, unit, (fp.root / unit.source).read_text(errors="replace", encoding="utf-8"))
                     for variant in variants:

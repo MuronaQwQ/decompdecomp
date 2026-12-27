@@ -172,11 +172,22 @@ def test_unassigned_data_sections_block_link_candidates(tmp_path):
                           [("a", 1, 0, 4), ("b", 1, 4, 4)])
     merged_base = _elf32([(".text", 1, 0x6, b"\x4e\x80\x00\x20"), (".rodata", 1, 0x2, b"\x01\x02\x03\x04\x05\x06\x07\x08")],
                          [("ab", 1, 0, 8)])
+    # Byte/padding/size differences in sections present in unit.target are left to fp.verify(), not blocked here.
+    shared_target = _elf32([(".text", 1, 0x6, b"\x4e\x80\x00\x20"), (".rodata", 1, 0x2, b"\x01\x02\x03\x04")],
+                           [("a", 1, 0, 4)])
+    shared_diff_base = _elf32(
+        [(".text", 1, 0x6, b"\x4e\x80\x00\x20"), (".rodata", 1, 0x2, b"\x01\x02\x03\x04\x05\x06\x07\x08")],
+        [("ab", 1, 0, 8)],
+    )
+    shared_pad_base = _elf32(
+        [(".text", 1, 0x6, b"\x4e\x80\x00\x20"), (".rodata", 1, 0x2, b"\x01\x02\x03\x04\0\0\0\0")],
+        [("a", 1, 0, 4), ("gap_pad", 1, 4, 4)],
+    )
     # Non-ELF (COFF-like) objects must be tolerated as "no verdict".
     coff_like = b"\x4c\x01\x01\x00" + b"\0" * 32
 
     sources = ["src/ok.c", "src/ro.c", "src/s2.c", "src/da.c", "src/bs.c", "src/pad.c",
-               "src/pad_t.c", "src/sym.c", "src/coff.c", "src/missing.c"]
+               "src/pad_t.c", "src/sym.c", "src/pad_diff.c", "src/coff.c", "src/missing.c"]
     objs = {
         "src/ok.c": (text_only, text_only),
         "src/ro.c": (text_only, with_rodata),
@@ -186,12 +197,17 @@ def test_unassigned_data_sections_block_link_candidates(tmp_path):
         "src/pad.c": (text_only, with_pad_only),
         "src/pad_t.c": (with_pad_only, text_only),
         "src/sym.c": (split_target, merged_base),
+        "src/pad_diff.c": (shared_target, shared_diff_base),
         "src/coff.c": (coff_like, coff_like),
     }
     net, _slug, proj, fp, rep = _make_dtk_fork(tmp_path, sources, unit_objs=objs)
     assert net.forks.link_candidates(proj, fp, rep) == [
-        "src/coff.c", "src/missing.c", "src/ok.c", "src/pad.c", "src/pad_t.c", "src/sym.c",
+        "src/coff.c", "src/missing.c", "src/ok.c", "src/pad.c", "src/pad_diff.c", "src/pad_t.c", "src/sym.c",
     ]
+    # Also verify explicit gap_ padding in a shared section does not trigger _data_mismatch.
+    (fp.root / "expected" / "pad_diff.o").write_bytes(shared_target)
+    (fp.root / "build" / "pad_diff.o").write_bytes(shared_pad_base)
+    assert net.forks._data_mismatch(fp.unit("pad_diff")) == []
 
 
 def test_link_restores_configure_py_on_exception(tmp_path, monkeypatch):
@@ -292,27 +308,43 @@ def test_link_failure_fingerprints_prevent_starvation_and_prune(tmp_path, monkey
     assert len(cfg1["link_failed_keys"]) == 40
     assert cfg1["link_cursor"] == "src/f39.c"
 
-    # Round 2: all 40 failures are unchanged, so only f40 is tried and linked immediately!
+    # Round 2: all 40 failures are unchanged; all_todo fails, then only f40 is tried and linked immediately!
     tried_singles.clear()
     verify_calls[0] = 0
     r2 = net.forks.link(slug, log=lambda *_: None)
     assert r2["linked"] == ["src/f40.c"] and r2["failed"] == {}
-    assert verify_calls[0] == 2  # baseline + all-at-once([f40])
+    assert tried_singles == ["src/f40.c"]
+    assert verify_calls[0] == 3  # baseline + all_todo + [f40]
+    # A successful link forgets older failures (none failed in this round) so dependent files get retried.
+    assert net.forks.get(slug)[2]["link_failed"] == {}
+    assert net.forks.get(slug)[2]["link_failed_keys"] == {}
 
-    # Mark f40 as Matching on disk, then Round 3 finds 0 fresh candidates and skips fp.verify() entirely!
+    # Mark f40 as Matching on disk; Round 3 retries the forgotten f00..f39, then Round 4 skips all 40.
     conf.write_text(fp.marked_matching(conf.read_text(encoding="utf-8"), ["src/f40.c"], "GABC01"), encoding="utf-8")
-    verify_calls[0] = 0
     r3 = net.forks.link(slug, log=lambda *_: None)
-    assert r3 == {"linked": [], "failed": {}, "skipped": 40}
+    assert r3["linked"] == [] and len(r3["failed"]) == 40
+    verify_calls[0] = 0
+    r4 = net.forks.link(slug, log=lambda *_: None)
+    assert r4 == {"linked": [], "failed": {}, "skipped": 40}
     assert verify_calls[0] == 0
 
-    # Modifying f05's source changes its fingerprint, so Round 4 retries ONLY f05.
+    # Modifying f05's source changes its fingerprint, so Round 5 retries ONLY f05.
     f05 = fp.root / "src" / "f05.c"
     f05.write_text(f05.read_text(encoding="utf-8") + "// touched\n", encoding="utf-8")
     st = f05.stat()
     os.utime(f05, ns=(st.st_atime_ns, st.st_mtime_ns + 10_000_000))
-    r4 = net.forks.link(slug, log=lambda *_: None)
-    assert list(r4["failed"]) == ["src/f05.c"]
+    seen_r5: list[list[str]] = []
+    real_verify = verify
+
+    def verify_r5(self, log=lambda *_: None):
+        states = self._states_in(conf.read_text(encoding="utf-8"))
+        seen_r5.append(sorted(s for s, (st, _, _) in states.items() if st == "Matching"))
+        return real_verify(self, log=log)
+
+    monkeypatch.setattr(fork_project.ForkProject, "verify", verify_r5)
+    r5 = net.forks.link(slug, log=lambda *_: None)
+    assert list(r5["failed"]) == ["src/f05.c"]
+    assert ["src/f05.c", "src/f40.c"] in seen_r5
     assert "src/f40.c" not in net.forks.get(slug)[2]["link_failed_keys"]
 
 
@@ -349,27 +381,39 @@ def test_link_and_sync_do_not_clobber_concurrent_suggestion_resolution(tmp_path,
 
 
 def test_try_compiler_and_search_flags_take_exclusive_tree_lock_when_unlinked(tmp_path, monkeypatch):
-    """#457: try_compiler and search_flags edit shared project config, so they must hold exclusive() even unlinked."""
+    """#457: try_compiler and search_flags edit shared project config, so they must hold exclusive() AND shared()
+    so work() does not refresh the working copy mid-try."""
     net, slug, proj, fp, _rep = _make_dtk_fork(tmp_path, ["src/a.c"])
     unit = fp.unit("a")
     assert not unit.complete
-    seen_writers: list[int | None] = []
+    seen: list[tuple[int | None, bool]] = []
+    refreshed: list[str] = []
 
-    def set_comp(fp_, source, compiler):
-        seen_writers.append(net.forks._tree(proj)._writer)
-        return "configure.py"
+    monkeypatch.setattr(fork_project.ForkProject, "builds_in_copy", property(lambda self: True))
+    monkeypatch.setattr(
+        fork_project.ForkProject, "current_copy",
+        lambda self, as_it_is=False: self if as_it_is else None,
+    )
+    monkeypatch.setattr(
+        fork_project.ForkProject, "working_copy",
+        lambda self: refreshed.append("refresh") or (self, False),
+    )
 
-    def set_flags(fp_, source, flags):
-        seen_writers.append(net.forks._tree(proj)._writer)
+    def record_lock() -> str:
+        tree = net.forks._tree(proj)
+        seen.append((tree._writer, tree.shared_here()))
+        before = len(refreshed)
+        assert net.forks.work(slug)[1].root == fp.root
+        assert len(refreshed) == before  # must NOT refresh mid-try
         return "configure.py"
 
     fake_console = SimpleNamespace(
         file_compiler=lambda fp_, src: "c1",
-        set_file_compiler=set_comp,
+        set_file_compiler=lambda fp_, source, compiler: record_lock(),
         project_compilers=lambda fp_: [SimpleNamespace(id="c1"), SimpleNamespace(id="c2")],
         file_flags=lambda fp_, src: ["-O2"],
         flag_variants=lambda own, fp_, src, flags: [own, ["-O1"]],
-        set_file_flags=set_flags,
+        set_file_flags=lambda fp_, source, flags: record_lock(),
     )
     monkeypatch.setattr("decompnet.app.forkengine.consoles.get", lambda platform: fake_console)
     monkeypatch.setattr(net.forks, "_baseline", lambda *a, **kw: ({}, True))
@@ -382,8 +426,10 @@ def test_try_compiler_and_search_flags_take_exclusive_tree_lock_when_unlinked(tm
     net.forks.try_compiler(agent, slug, "fn_a", "c2", source="int fn_a(void){return 0;}")
     net.forks.search_flags(agent, slug, "fn_a", source="int fn_a(void){return 0;}")
     me = threading.get_ident()
-    # Both the switch and the revert in try_compiler and search_flags ran under exclusive().
-    assert len(seen_writers) == 4 and all(w == me for w in seen_writers)
+    # Both the switch and the revert ran under exclusive() AND shared(), and work() never refreshed mid-try.
+    assert len(seen) == 4 and all(w == me and sh for w, sh in seen)
+    assert refreshed == ["refresh", "refresh"]  # only the initial work() before each call, never mid-try
+    assert not net.forks._tree(proj).shared_here()
 
 
 def test_split_file_reports_broken_baseline_instead_of_blaming_split(tmp_path, monkeypatch):
@@ -464,3 +510,199 @@ def test_link_cursor_rotates_past_40_fresh_failures(tmp_path, monkeypatch):
     assert seen_round[:5] == sources[40:]
     assert len(seen_round) == 40
     assert net.forks.get(slug)[2]["link_cursor"] == "src/f34.c"
+
+
+def test_link_tries_all_todo_together_for_mutual_dependencies(tmp_path, monkeypatch):
+    """a.c fails alone in round 1; once b.c finishes, all_todo tries [a.c, b.c] together first and links both."""
+    net, slug, _proj, fp, rep = _make_dtk_fork(tmp_path, ["src/a.c", "src/b.c"])
+    conf = fp.root / "configure.py"
+    rep_holder = [dict(units=[rep["units"][0]])]  # Round 1: only a.c is finished.
+
+    def verify(self, log=lambda *_: None):
+        states = self._states_in(conf.read_text(encoding="utf-8"))
+        active = sorted(s for s, (st, _, _) in states.items() if st == "Matching")
+        if active == [] or active == ["src/a.c", "src/b.c"]:
+            return True, "ok"
+        return False, "FAILED: unresolved symbol"
+
+    _stub_fork_build(monkeypatch, fp, rep, verify)
+    monkeypatch.setattr(fork_project.ForkProject, "report", lambda self, **kw: rep_holder[0])
+
+    r1 = net.forks.link(slug, log=lambda *_: None)
+    assert r1["linked"] == [] and list(r1["failed"]) == ["src/a.c"]
+    assert "src/a.c" in net.forks.get(slug)[2]["link_failed_keys"]
+
+    # Round 2: b.c finishes too (a.c is unchanged/failed). all_todo=[a.c, b.c] succeeds together!
+    rep_holder[0] = rep
+    r2 = net.forks.link(slug, log=lambda *_: None)
+    assert r2["linked"] == ["src/a.c", "src/b.c"] and r2["failed"] == {}
+    assert net.forks.get(slug)[2]["link_failed"] == {}
+    assert net.forks.get(slug)[2]["link_failed_keys"] == {}
+
+
+def test_link_clears_old_failures_after_successful_link_keeping_current_round(tmp_path, monkeypatch):
+    """Linking b.c clears older failure a.c while preserving c.c which failed in the current round."""
+    net, slug, _proj, fp, rep = _make_dtk_fork(tmp_path, ["src/a.c", "src/b.c", "src/c.c"])
+    conf = fp.root / "configure.py"
+    rep_holder = [dict(units=[rep["units"][0]])]
+
+    def verify(self, log=lambda *_: None):
+        states = self._states_in(conf.read_text(encoding="utf-8"))
+        active = sorted(s for s, (st, _, _) in states.items() if st == "Matching")
+        if active == [] or active == ["src/b.c"]:
+            return True, "ok"
+        return False, "FAILED: mismatch"
+
+    _stub_fork_build(monkeypatch, fp, rep, verify)
+    monkeypatch.setattr(fork_project.ForkProject, "report", lambda self, **kw: rep_holder[0])
+
+    r1 = net.forks.link(slug, log=lambda *_: None)
+    assert r1["linked"] == [] and list(r1["failed"]) == ["src/a.c"]
+
+    rep_holder[0] = rep
+    r2 = net.forks.link(slug, log=lambda *_: None)
+    assert r2["linked"] == ["src/b.c"] and list(r2["failed"]) == ["src/c.c"]
+    cfg2 = net.forks.get(slug)[2]
+    assert list(cfg2["link_failed"]) == ["src/c.c"]
+    assert list(cfg2["link_failed_keys"]) == ["src/c.c"]
+
+
+def test_check_clears_link_failures_and_cursor(tmp_path, monkeypatch):
+    """Check again clears remembered link failures and cursor so temporary failures are retried."""
+    net, slug, proj, fp, rep = _make_dtk_fork(tmp_path, ["src/a.c"])
+    net.forks._update_cfg(proj, lambda c: c.update({
+        "link_failed": {"src/a.c": "disk full"},
+        "link_failed_keys": {"src/a.c": "deadbeef"},
+        "link_cursor": "src/a.c",
+    }))
+    monkeypatch.setattr(ForkEngine, "sync", lambda self, *a, **kw: {})
+    monkeypatch.setattr(ForkEngine, "link_soon", lambda self, *a, **kw: None)
+
+    net.forks.check(slug, log=lambda *_: None)
+    cfg = net.forks.get(slug)[2]
+    assert "link_failed" not in cfg
+    assert "link_failed_keys" not in cfg
+    assert "link_cursor" not in cfg
+
+
+def test_link_trial_backup_restores_after_crash_and_cleans_up(tmp_path, monkeypatch):
+    """link() backs up configure.py before trial edits, removes the backup after commit/restore,
+    and link()/check() restore configure.py if a backup was left behind by an abrupt quit."""
+    net, slug, _proj, fp, rep = _make_dtk_fork(tmp_path, ["src/a.c"])
+    conf = fp.root / "configure.py"
+    backup = net.forks._link_trial_path(fp)
+    original = conf.read_bytes()
+    saw_backup = []
+
+    def verify_fail(self, log=lambda *_: None):
+        states = self._states_in(conf.read_text(encoding="utf-8"))
+        if states.get("src/a.c", ("",))[0] == "Matching":
+            assert backup.is_file() and backup.read_bytes() == original
+            saw_backup.append(True)
+            return False, "FAILED: mismatch"
+        return True, "ok"
+
+    _stub_fork_build(monkeypatch, fp, rep, verify_fail)
+    res = net.forks.link(slug, log=lambda *_: None)
+    assert res["linked"] == [] and saw_backup == [True]
+    assert not backup.exists() and conf.read_bytes() == original
+
+    # Successful commit also removes the backup (touch a.c so its failure fingerprint is fresh).
+    a_c = fp.root / "src" / "a.c"
+    st = a_c.stat()
+    os.utime(a_c, ns=(st.st_atime_ns, st.st_mtime_ns + 10_000_000))
+    _stub_fork_build(monkeypatch, fp, rep, lambda self, log=lambda *_: None: (True, "ok"))
+    res_ok = net.forks.link(slug, log=lambda *_: None)
+    assert res_ok["linked"] == ["src/a.c"] and not backup.exists()
+
+    # Simulate abrupt crash: dirty configure.py + lingering backup file.
+    backup.parent.mkdir(parents=True, exist_ok=True)
+    backup.write_bytes(original)
+    dirty = fp.marked_matching(original.decode("utf-8"), ["src/a.c"], "GABC01")
+    conf.write_text(dirty, encoding="utf-8")
+    monkeypatch.setattr(fork_project.ForkProject, "report", lambda self, **kw: {"units": []})
+    net.forks.link(slug, log=lambda *_: None)
+    assert conf.read_bytes() == original and not backup.exists()
+
+    # check() also restores from a lingering backup.
+    backup.write_bytes(original)
+    conf.write_text(dirty, encoding="utf-8")
+    monkeypatch.setattr(ForkEngine, "link_soon", lambda self, *a, **kw: None)
+    net.forks.check(slug, log=lambda *_: None)
+    assert conf.read_bytes() == original and not backup.exists()
+
+
+def test_link_rechecks_and_clears_baseline_broken_when_nothing_fresh_or_todo(tmp_path, monkeypatch):
+    """baseline_broken is re-verified and cleared on link() even when all_todo or fresh is empty."""
+    net, slug, proj, fp, rep = _make_dtk_fork(tmp_path, ["src/a.c"])
+    verify_ok = [False]
+    verify_calls = [0]
+
+    def verify(self, log=lambda *_: None):
+        verify_calls[0] += 1
+        return (verify_ok[0], "ok" if verify_ok[0] else "FAILED: bad checksum")
+
+    _stub_fork_build(monkeypatch, fp, rep, verify)
+    # Case 1: all_todo is empty, baseline_broken is set.
+    net.forks._set_baseline_broken(proj, "stale error")
+    monkeypatch.setattr(fork_project.ForkProject, "report", lambda self, **kw: {"units": []})
+    r1 = net.forks.link(slug, log=lambda *_: None)
+    assert verify_calls[0] == 1 and "error" in r1
+    assert net.forks.get(slug)[2]["baseline_broken"]
+
+    verify_ok[0] = True
+    r2 = net.forks.link(slug, log=lambda *_: None)
+    assert verify_calls[0] == 2 and r2 == {"linked": [], "failed": {}}
+    assert not net.forks.get(slug)[2].get("baseline_broken")
+
+    # Case 2: fresh is empty (a.c already failed with same key), baseline_broken is set.
+    monkeypatch.setattr(fork_project.ForkProject, "report", lambda self, **kw: rep)
+    verify_ok[0] = False
+    splits_entries = net.forks._splits_entries(fp, net.forks.get(slug)[2])
+    key = net.forks._link_key(fp, "src/a.c", splits_entries)
+    net.forks._update_cfg(proj, lambda c: c.update({
+        "link_failed": {"src/a.c": "old"},
+        "link_failed_keys": {"src/a.c": key},
+        "baseline_broken": "broken again",
+    }))
+    verify_calls[0] = 0
+    r3 = net.forks.link(slug, log=lambda *_: None)
+    assert verify_calls[0] == 1 and "error" in r3
+
+    verify_ok[0] = True
+    r4 = net.forks.link(slug, log=lambda *_: None)
+    assert verify_calls[0] == 2 and r4 == {"linked": [], "failed": {}, "skipped": 1}
+    assert not net.forks.get(slug)[2].get("baseline_broken")
+
+
+def test_baseline_suspects_single_pass_skips_incomplete_units(tmp_path):
+    """_baseline_suspects makes one pass over fp.units() and ignores units not complete in the active version."""
+    text_only = _elf32([(".text", 1, 0x6, b"\x4e\x80\x00\x20")])
+    with_rodata = _elf32([(".text", 1, 0x6, b"\x4e\x80\x00\x20"), (".rodata", 1, 0x2, b"extra\0")],
+                         [("s0", 1, 0, 6)])
+    net, _slug, _proj, fp, _rep = _make_dtk_fork(
+        tmp_path, ["src/active.c", "src/other_ver.c"],
+        matching={"src/active.c"},
+        unit_objs={
+            "src/active.c": (text_only, with_rodata),
+            "src/other_ver.c": (text_only, with_rodata),
+        },
+    )
+    # Mark other_ver.c as MatchingFor another version in configure.py, while objdiff metadata keeps complete=False.
+    conf = fp.root / "configure.py"
+    conf.write_text(conf.read_text(encoding="utf-8").replace(
+        'Object(NonMatching, "other_ver.c")',
+        'Object(MatchingFor("OTHER1"), "other_ver.c")',
+    ), encoding="utf-8")
+
+    units_calls = [0]
+    real_units = fp.units
+
+    def counted_units():
+        units_calls[0] += 1
+        return real_units()
+
+    fp.units = counted_units
+    suspects = net.forks._baseline_suspects(fp)
+    assert units_calls[0] == 1
+    assert suspects == ["src/active.c (.rodata)"]
