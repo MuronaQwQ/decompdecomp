@@ -63,6 +63,8 @@ FILE_COMPILERS = CONFIG.parent / "file_compilers.json"  # {"src/auto/text_004010
 FILE_FLAGS = CONFIG.parent / "file_flags.json"  # {"src/auto/text_00401000.cpp": ["/Oy-"]}: files built with more flags
 BUILD = Path("build") / VERSION
 FACTS = BUILD / "configure.facts"
+NAMES_MAP = BUILD / "names_map.json"
+DATA_REF = re.compile(r"D_[0-9A-Fa-f]{8,16}")
 
 
 def q(argv: list[str]) -> str:
@@ -175,13 +177,51 @@ def write_facts(text: str) -> None:
         FACTS.write_text(text, encoding="utf-8")
 
 
+def names_map_payload(info: dict, config_stat: os.stat_result) -> dict:
+    """Minimal rename tables tools/names.py reads (wanted, real names, machine) without functions.json's relocation
+    arrays, tagged with functions.json's mtime and size so names.py ignores a stale copy."""
+    table: dict[str, str] = {}
+    for functions in info.get("units", {}).values():
+        for fn in functions:
+            table[f"func_{fn['addr']:08X}"] = fn["name"]
+            for _, _, name, _ in fn["relocs"]:
+                if name:
+                    bare = name.lstrip("_")
+                    if bare.startswith("D_") and DATA_REF.fullmatch(bare):
+                        table[bare] = name
+    payload: dict[str, object] = {
+        "config_mtime_ns": config_stat.st_mtime_ns,
+        "config_size": config_stat.st_size,
+        "wanted": table,
+        "names": info.get("names") or {},
+    }
+    if "machine" in info:
+        payload["machine"] = info["machine"]
+    return payload
+
+
+def write_names_map(info: dict, config_stat: os.stat_result) -> None:
+    """Write build/<version>/names_map.json atomically beside configure.facts (already gitignored and copied into
+    working copies, and outside config/ so compile_tools revision hashes stay untouched)."""
+    NAMES_MAP.parent.mkdir(parents=True, exist_ok=True)
+    tmp = NAMES_MAP.with_name(f"{NAMES_MAP.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(json.dumps(names_map_payload(info, config_stat), separators=(",", ":")), encoding="utf-8")
+        os.replace(tmp, NAMES_MAP)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 def main() -> None:
     headers = [p.as_posix() for p in files("include", (".h", ".hpp"))]
     sources = [s.as_posix() for s in files("src", (".c", ".cpp"))]
     write_facts(facts(headers, sources))
     if args.facts:
         return
+    config_stat = CONFIG.stat()
     info = json.loads(CONFIG.read_text(encoding="utf-8"))
+    write_names_map(info, config_stat)
     units = info["units"]
     # written aside and put in place whole: a configure that stops half way (a driver it can't read) leaves the last
     # build.ninja, so ninja runs this again and shows why
@@ -189,7 +229,7 @@ def main() -> None:
         n = ninja_syntax.Writer(f)
         n.rule("delink", f"{PY} tools/delink.py {CONFIG.as_posix()} {(BUILD / 'target').as_posix()}", restat=True)
         compiler = [PYTHON, "tools/compile.py", "--config", CONFIG.as_posix()]
-        # The runner invokes the compiler and names.py separately: cmd /c misparsed quoted compiler paths.
+        # The runner invokes the compiler and runs names.py in-process: cmd /c misparsed quoted compiler paths.
         # $runner: what runs the file's compiler (wibo, wine or nothing: runner())
         n.rule("cl", q(compiler).replace("$", "$$") + " $runner --compiler $cl $includes --output $out "
                "--source $in -- " + q(CL_FLAGS).replace("$", "$$") + " $cflags")

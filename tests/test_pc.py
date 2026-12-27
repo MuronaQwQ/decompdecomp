@@ -413,16 +413,17 @@ def test_a_compiler_without_sdk_headers_can_build_from_the_project_header(tmp_pa
     monkeypatch.setattr(sys, "argv", ["compile.py", "--compiler", "cl.exe", "--config", "functions.json",
                                       "--source", "sample.c", "--output", "sample.obj", "--", "/c"])
     calls: list[list[str]] = []
+    renamed: list[tuple[str, str]] = []
 
     def run(command, **_kwargs):
         calls.append(command)
         return subprocess.CompletedProcess(command, 0)
 
     monkeypatch.setattr(compile_py.subprocess, "run", run)
+    monkeypatch.setattr(compile_py, "_rename_symbols", lambda cfg, out: renamed.append((cfg, out)) or 0)
     assert compile_py.main() == 0
-    assert len(calls) == 2
-    assert calls[0] == ["cl.exe", "/c", "/Iinclude", "/Fosample.obj", "sample.c"]
-    assert calls[1][1:] == [str(Path(compile_py.__file__).with_name("names.py")), "functions.json", "sample.obj"]
+    assert calls == [["cl.exe", "/c", "/Iinclude", "/Fosample.obj", "sample.c"]]
+    assert renamed == [("functions.json", "sample.obj")]
 
 
 def test_a_real_name_stands_for_its_address_however_c_or_cpp_spells_it():
@@ -5578,13 +5579,15 @@ def test_a_dll_changed_in_the_project_is_read_again_without_the_program_changing
     assert scratch_pe.data_bytes(root, manifest, 0x401000, 3) == bytes.fromhex("33c0c3")
     assert len(parsed) == 4  # the .exe and its two DLLs, once (the .exe twice: programs reads it too, as before)
     assert len(loaded) == 1  # (functions.json once: until it changes, the DLLs are the ones the key names)
-    assert [Path(path) for path, _ in next(iter(scratch_pe._PROGRAMS))] == [exe, config, engine, logic]
+    mine = [k for k in scratch_pe._PROGRAMS if Path(k[0][0]) == exe]
+    assert len(mine) == 1 and [Path(path) for path, _ in mine[0]] == [exe, config, engine, logic]
     data = bytearray(logic.read_bytes())
     data[0x200] = 0x33  # the first byte of logic.dll's code at 0x10011000 (its file offset is 0x200)
     logic.write_bytes(bytes(data))
     assert scratch_pe.data_bytes(root, manifest, 0x10011000, 6) == bytes.fromhex("3310100110c3")
     assert "33 10 10 01 10 c3" in scratch_pe.read_data(root, manifest, "D_10011000", 8)
-    assert len(parsed) == 8 and len(scratch_pe._PROGRAMS) == 1  # (parsed again, once)
+    mine = [k for k in scratch_pe._PROGRAMS if Path(k[0][0]) == exe]
+    assert len(parsed) == 8 and len(mine) == 1  # (parsed again, once; replaced the stale entry for this project)
     engine.unlink()
     assert scratch_pe.data_bytes(root, manifest, 0x10011000, 6) is None
     with pytest.raises(OSError):
