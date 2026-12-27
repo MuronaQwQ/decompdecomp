@@ -22,7 +22,7 @@ import subprocess
 import threading
 import time
 from bisect import bisect_left
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
@@ -252,6 +252,7 @@ class _TreeLock:
 
 BATCH_UNITS = 16  # units one run of a project's build takes at most
 LOST_SHOWN = 10  # matched functions a build tools change that was taken back names in the project's feed
+DATA_INDEX_PROJECTS = 4  # projects whose data-symbol index is kept in memory at once
 
 
 @dataclass(frozen=True)
@@ -630,6 +631,8 @@ class ForkEngine:
         self._preflight_locks: dict[int, threading.Lock] = defaultdict(threading.Lock)
         self._preflighted: set[int] = set()  # projects checked since the app started (overview's check)
         self._parts: dict[Path, tuple] = {}  # project root -> (its config files' stat, _file_parts' answer)
+        self._data_idx: OrderedDict[int, tuple[int, dict[str, list[str]]]] = OrderedDict()
+        self._data_idx_lock = threading.Lock()
 
     # ------------------------------------------------------------------ pre-flight
 
@@ -2342,12 +2345,30 @@ class ForkEngine:
             for sym, ops in entry["ops"].items():
                 if (uname, sym) != (fn["unit"], meta.get("symbol")):
                     cands[f"{uname}\0{sym}"] = ops
-        out = []
+        ranked = similarity.rank(target, cands, top=top * 2)
+        if not ranked:
+            return []
+        pairs = [key.split("\0", 1) for key, _ in ranked]
+        # Only the top hits' rows (by UNIQUE(project_id, name) first, then idx_functions_unit for disambiguated names):
+        # reading every function of a large project and parsing every meta JSON on every brief was a full-table scan.
+        syms = list(dict.fromkeys(sym for _, sym in pairs))
         rows = {(r["unit"], self._meta(r).get("symbol")): r for r in self.net.store.all(
-            "SELECT id, name, unit, status, best_score, attempts, meta, n_insns FROM functions WHERE project_id=?",
-            proj["id"])}
-        for key, sim in similarity.rank(target, cands, top=top * 2):
-            uname, sym = key.split("\0", 1)
+            f"SELECT id, name, unit, status, best_score, attempts, meta, n_insns FROM functions "
+            f"WHERE project_id=? AND name IN ({','.join('?' * len(syms))})",
+            proj["id"], *syms)}
+        missing = [(uname, sym) for uname, sym in pairs if (uname, sym) not in rows]
+        if missing:
+            units = list(dict.fromkeys(uname for uname, _ in missing))
+            msyms = list(dict.fromkeys(sym for _, sym in missing))
+            for r in self.net.store.all(
+                f"SELECT id, name, unit, status, best_score, attempts, meta, n_insns FROM functions "
+                f"WHERE project_id=? AND unit IN ({','.join('?' * len(units))}) "
+                f"AND CASE WHEN json_valid(meta) THEN json_extract(meta, '$.symbol') END "
+                f"IN ({','.join('?' * len(msyms))})",
+                proj["id"], *units, *msyms):
+                rows[(r["unit"], self._meta(r).get("symbol"))] = r
+        out = []
+        for (uname, sym), (_, sim) in zip(pairs, ranked):
             if (uname, sym) in rows:
                 out.append((rows[(uname, sym)], sim))
         out.sort(key=lambda x: (x[0]["status"] != "matched", -x[1]))
@@ -3972,9 +3993,11 @@ class ForkEngine:
                             return f"{c}: {res['text']}\nThat's {unit.source}'s own compiler: nothing to switch."
                         if res["matched"]:
                             kept = c
-                            self.net.bump_generation(proj["id"])  # (earlier compiles of the file aren't repeats)
                             self._commit(proj, fp.save([]), rel, f"Build {unit.source} with {c}\n\n{fn['name']} matches with "
                                                         f"it (found by {agent.name} with decompdecomp).")
+                            with self.net.store.tx() as db:
+                                # Also bumps generation (GENERATION_EVENTS) and clears model-family release cooldowns.
+                                self.net._event(db, proj["id"], agent.id, "compiler", f"{unit.source}: {c}")
                             self.net.filecompilers.tried(slug, unit.source, c)  # (the range checks around it)
                             return f"{c}: {res['text']}\n{unit.source} is built with {c} from now on."
                         if res.get("broken"):  # the file's other functions need its own compiler
@@ -4046,9 +4069,11 @@ class ForkEngine:
                             return f"{res['text']}\nThat's with {unit.source}'s own flags: nothing to change."
                         if res["matched"]:
                             kept = variant
-                            self.net.bump_generation(proj["id"])  # (earlier compiles of the file aren't repeats)
                             self._commit(proj, fp.save([]), rel, f"Build {unit.source} with {shown(variant)}\n\n{fn['name']} "
                                                         f"matches with them (found by {agent.name} with decompdecomp).")
+                            with self.net.store.tx() as db:
+                                # Also bumps generation (GENERATION_EVENTS) and clears model-family release cooldowns.
+                                self.net._event(db, proj["id"], agent.id, "compiler", f"{unit.source}: {shown(variant)}")
                             return f"{shown(variant)}: {res['text']}\n{unit.source} is built with them from now on."
                         why = "breaks the file's matched functions" if res.get("broken") else \
                             "doesn't build" if res["score"] is None else f"score {res['score']}"
@@ -4516,13 +4541,21 @@ class ForkEngine:
                            "the source; a function is shown by get_function)")
 
     def _data_index(self, proj, fp: ForkProject) -> dict[str, list[str]]:
-        """Data symbol -> units whose target object defines it (built once per objdiff.json)."""
+        """Data symbol -> units whose target object defines it (built once per objdiff.json, LRU across projects)."""
         from elftools.elf.elffile import ELFFile
 
-        key = (proj["id"], (fp.root / "objdiff.json").stat().st_mtime_ns if (fp.root / "objdiff.json").exists() else 0)
-        cached = getattr(self, "_data_idx", None)
-        if cached and cached[0] == key:
-            return cached[1]
+        pid = proj["id"]
+        objdiff_path = fp.root / "objdiff.json"
+        mtime = objdiff_path.stat().st_mtime_ns if objdiff_path.exists() else 0
+        cache = getattr(self, "_data_idx", None)
+        if not isinstance(cache, OrderedDict):
+            cache = self._data_idx = OrderedDict()
+        lock = getattr(self, "_data_idx_lock", None)
+        with lock if lock is not None else nullcontext():
+            cached = cache.get(pid)
+            if cached is not None and cached[0] == mtime:
+                cache.move_to_end(pid)
+                return cached[1]
         index: dict[str, list[str]] = defaultdict(list)
         for unit in fp.units():
             if unit.target is None or not unit.target.exists():
@@ -4535,8 +4568,13 @@ class ForkEngine:
                             index[x.name].append(unit.name)
             except Exception:
                 continue
-        self._data_idx = (key, dict(index))
-        return self._data_idx[1]
+        built = dict(index)
+        with lock if lock is not None else nullcontext():
+            cache[pid] = (mtime, built)
+            cache.move_to_end(pid)
+            while len(cache) > DATA_INDEX_PROJECTS:
+                cache.popitem(last=False)
+        return built
 
     @staticmethod
     def _did_you_mean(fp: ForkProject, path: str) -> str:
