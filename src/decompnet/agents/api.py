@@ -42,8 +42,19 @@ API_TRIM_FACTOR = 0.6
 API_TIMEOUT, API_CONNECT_TIMEOUT = 300, 15
 PROPS_TIMEOUT = 5  # asking a llama.cpp server its context
 MIN_CONTEXT = 2048
+MIN_BUDGET = 512  # floor for the conversation budget after schema / trim retries so fit() never gets <= 0
+MIN_WORK_TOKENS = 2048  # room left for the first claim before dropping embedded guides on tight local contexts
+MIN_SYSTEM_TOKENS = 512  # never trim the system prompt smaller than this on extreme tiny contexts
 LOCAL_CONTEXT = 16384  # what a local server runs when it doesn't say (they often run small contexts)
 REMOTE_CONTEXT = 128000
+SESSION_START = "Begin your session."
+UP_FRONT_HEADING = "\nKnow-how you'd otherwise read with guide() (more topics: guide()):\n\n"
+_PROMPT_TRAILERS = (
+    "\nWhat agents learned about this game ",
+    "\nProposals waiting for a second model ",
+    "\nThe user's instructions for this project (they come first):\n",
+    "\nThe project's owner chose the order helpers take functions in: ",
+)
 CHARS_PER_TOKEN = 3  # code and assembly run about 3 characters a token
 TOKENS_PER_MESSAGE = 4  # what a message costs beyond its text
 TRIM_ABOVE, TRIM_TO = 300, 240  # characters: an old message longer than this is cut to this
@@ -114,15 +125,22 @@ class Api(Agent):
             headers = {"Content-Type": "application/json"}
             if s.options.get("api_key"):
                 headers["Authorization"] = f"Bearer {s.options['api_key']}"
-        schema = api_tool_schemas(fork=bool(net.fork_slug(s.slug)), names=tools.project_tools(net, s.slug, agent))
-        messages = [{"role": "system", "content": manager.app_instructions(s)},
-                    {"role": "user", "content": manager.prompt(s)}]
+        task = "readable" if s.options.get("task") == "readable" else "work"
+        schema = api_tool_schemas(fork=bool(net.fork_slug(s.slug)),
+                                  names=tools.project_tools(net, s.slug, agent, task=task))
+        # Put the static prompt and up-front guides in `system` (with a short user kick-off) so fold() and fit()
+        # editing messages[2:] never invalidate the cached system prefix on Anthropic or OpenRouter.
+        system_text = "\n\n".join(part for part in (manager.app_instructions(s), manager.prompt(s)) if part)
         count = int(s.options.get("per_session", PER_SESSION))
-        used_tool, start, done = False, len(messages), 0
+        used_tool, done = False, 0
         with httpx.Client(timeout=httpx.Timeout(API_TIMEOUT, connect=API_CONNECT_TIMEOUT)) as client:
             window = context_window(client, base, s.options)
             s.push("info", f"session {s.runs}: {model} via {base} ({window // 1000}K tokens of context)")
-            budget = int(window * API_CONTEXT_SHARE) - _tokens(schema)  # room for the reply and the tools' definitions
+            budget = max(MIN_BUDGET, int(window * API_CONTEXT_SHARE) - _tokens(schema))  # room for reply and tools
+            system_text = fit_system(system_text, max(MIN_SYSTEM_TOKENS, budget - MIN_WORK_TOKENS))
+            messages = [{"role": "system", "content": system_text},
+                        {"role": "user", "content": SESSION_START}]
+            start = len(messages)
             for _step in range(int(s.options.get("max_steps", API_STEPS))):
                 if s.stop.is_set():
                     return True
@@ -134,7 +152,7 @@ class Api(Agent):
                     r = _complete(client, base, headers, request, s.stop, native)
                     if r.status_code == 200 or not _too_long(r):
                         break
-                    budget = int(budget * API_TRIM_FACTOR)  # the server counts differently, or knows better: trim more
+                    budget = max(MIN_BUDGET, int(budget * API_TRIM_FACTOR))  # server counts differently: trim more
                 if r.status_code == STOPPED and s.stop.is_set():  # (a proxy may answer 499 itself)
                     return True
                 if r.status_code != 200:
@@ -324,13 +342,34 @@ def api_usage(usage: dict) -> dict:
     return {"input": max(0, prompt - cached), "cache_read": cached, "output": output, "turns": 1}
 
 
+def _is_openrouter_anthropic(base: str, model: str) -> bool:
+    """OpenRouter's OpenAI-compatible route for Claude models needs an explicit cache_control block on the system
+    prompt; without it, OpenRouter bills the full static prompt and guides uncached on every turn."""
+    host = re.sub(r"^\w+://", "", base.strip()).split("/", 1)[0].rsplit("@", 1)[-1].split(":", 1)[0].lower()
+    if host != "openrouter.ai" and not host.endswith(".openrouter.ai"):
+        return False
+    lower = model.lower()
+    return "claude" in lower or "anthropic/" in lower
+
+
+def _with_openrouter_cache(base: str, request: dict) -> dict:
+    """Wrap the system prompt with Anthropic's ephemeral cache breakpoint when calling Claude via OpenRouter."""
+    if not _is_openrouter_anthropic(base, str(request.get("model") or "")):
+        return request
+    msgs = request.get("messages") or []
+    if not msgs or msgs[0].get("role") != "system" or not isinstance(msgs[0].get("content"), str) or not msgs[0]["content"]:
+        return request
+    cached = {**msgs[0], "content": [{"type": "text", "text": msgs[0]["content"], "cache_control": {"type": "ephemeral"}}]}
+    return {**request, "messages": [cached, *msgs[1:]]}
+
+
 def _complete(client, base: str, headers: dict, request: dict, stop, native: bool = False) -> httpx.Response:
     """Send a chat-completions request: to {base}/chat/completions, or for Anthropic's own API translated to
     {base}/messages, its streamed answer put together and translated back (a 200 comes back as a chat-completions
     reply; any other answer as it came). A thinking block the API refuses as bound to another conversation is stripped
     and the request sent once more (api_anthropic.strip_thinking)."""
     if not native:
-        return _post(client, f"{base}/chat/completions", headers, request, stop)
+        return _post(client, f"{base}/chat/completions", headers, _with_openrouter_cache(base, request), stop)
 
     def send(body):
         return _post(client, f"{base}/messages", headers, body, stop, lambda *a: _stream(*a, stop))
@@ -422,6 +461,26 @@ def _too_long(r) -> bool:
     """The server refused the request because it doesn't fit the model's context."""
     return r.status_code in TOO_LONG_STATUSES and bool(re.search(
         r"context|too long|exceed|maximum.*tokens|n_ctx|prompt is too|reduce the length", r.text[:TOO_LONG_READ], re.I))
+
+
+def fit_system(text: str, max_tokens: int) -> str:
+    """Keep the static system prompt within `max_tokens` so small local contexts still have room for the first
+    claim: drop the embedded up-front guides first (the agent can still call guide()), then trim only if still
+    over the cap."""
+    if not text or max_tokens <= 0 or _tokens(text) <= max_tokens:
+        return text
+    if (idx := text.find(UP_FRONT_HEADING)) != -1:
+        after = idx + len(UP_FRONT_HEADING)
+        tail_starts = [pos for marker in _PROMPT_TRAILERS if (pos := text.find(marker, after)) != -1]
+        tail = text[min(tail_starts):] if tail_starts else ""
+        note = "\n(Up-front guides omitted to fit this model's context; call guide() when you need a topic.)\n"
+        text = text[:idx] + note + tail
+        if _tokens(text) <= max_tokens:
+            return text
+    limit = max(TRIM_TO, (max_tokens - TOKENS_PER_MESSAGE) * CHARS_PER_TOKEN)
+    if len(text) <= limit:
+        return text
+    return text[:limit] + "\n[... system prompt trimmed to fit this model's context]"
 
 
 def fit(messages: list[dict], budget: int, keep: int = 2) -> int:
@@ -597,11 +656,13 @@ def api_tool_schemas(fork: bool = False, names: list[str] | None = None) -> list
                          new_name=st("new file path (optional)"), data=st("e.g. .rodata:0x88 .data:0x28 (optional)"))),
     }
     if fork:
-        defs["compile_and_diff"] = ("Write one complete function definition into its source file, build it and diff "
-                                    "with objdiff. 100% / score 0 = matched. One claim gets at most twice the "
-                                    "function's move-on number of compiles without a better score (in a row or not); "
-                                    "then it takes no more: release_function.",
-                                    s(function=st("function name", True), source=st("the function definition", True)))
+        defs["compile_and_diff"] = ("Write complete function definition(s) into their source file, build it and diff "
+                                    "with objdiff. 100% / score 0 = matched. Several functions (\"a, b, c\"): send "
+                                    "all their definitions in one source; each is judged on its own. One claim gets "
+                                    "at most twice the function's move-on number of compiles without a better score "
+                                    "(in a row or not); then it takes no more: release_function.",
+                                    s(function=st("function name, or several: a, b, c", True),
+                                      source=st("the complete function definition(s)", True)))
     names = set(tools.tool_names(fork) if names is None else names)
     return [{"type": "function", "function": {"name": n, "description": d, "parameters": p}}
             for n, (d, p) in defs.items() if n in names]

@@ -3,7 +3,9 @@ built-in API agent. Every tool works on the project the agent was started on."""
 
 from __future__ import annotations
 
+import json
 import re
+import sqlite3
 from importlib import resources
 from typing import Callable
 
@@ -246,7 +248,8 @@ def _fork(net: RomNetwork, slug: str, what: str) -> str:
     return slug
 
 
-def project_info(net: RomNetwork, slug: str) -> str:
+def project_info(net: RomNetwork, slug: str, agent: Agent | None = None) -> str:
+    managed = bool(_helper_task(net, slug, agent))
     wish = net.instructions(slug)
     text = _project_info(net, slug)
     open_ = net.overview(slug).get("suggestions") or []
@@ -255,12 +258,19 @@ def project_info(net: RomNetwork, slug: str) -> str:
             f"- {s['toolchain'] or '(setup)'} {' '.join(s['flags'])}"
             + "".join(f" 0x{a:X}-0x{b:X}" for a, b in s.get("ranges", [])) + f": {s['text'][:200]} [{len(s['agents'])} agree"
             + (f"; {s['check']}" if s["check"] else "") + "]" for s in open_)
-    if not net.fork_slug(slug) and (known := net.knowledge.for_prompt(slug)):
+    known = "" if net.fork_slug(slug) else net.knowledge.for_prompt(slug)
+    if managed:
+        # Manager.prompt already sends shared knowledge and project instructions at session start;
+        # repeating them in project_info duplicated several kilobytes on turn 1.
+        parts = [label for label, present in (("shared knowledge", known), ("project instructions", wish)) if present]
+        if parts:
+            text += f"\n({' and '.join(parts).capitalize()} are already in your session prompt.)\n"
+    elif known:
         text += "\n" + known + "\n"
     if (order := net.claim_order(slug)):
         text += (f"\nThe project's owner chose the order helpers take functions in: {CLAIM_ORDERS[order]}. "
                  "claim_function without a function follows it; name a function to get that one.\n")
-    return text + (f"\nThe user's instructions for this project (they come first):\n{wish}" if wish else "")
+    return text + (f"\nThe user's instructions for this project (they come first):\n{wish}" if wish and not managed else "")
 
 
 def _project_info(net: RomNetwork, slug: str) -> str:
@@ -314,7 +324,7 @@ def _add_note(net: RomNetwork, agent: Agent, slug: str, text: str, function: str
 
 
 HANDLERS: dict[str, Callable[..., str]] = {
-    "project_info": lambda net, agent, slug: project_info(net, slug),
+    "project_info": lambda net, agent, slug: project_info(net, slug, agent),
     "claim_function": lambda net, agent, slug, function="", strategy="", count=1:
         _claim(net, agent, slug, function, strategy, count),
     "get_function": lambda net, agent, slug, function, asm_start=0:
@@ -380,6 +390,16 @@ ROM_ONLY = {"get_context", "edit_context", "split_function", "redraft", "search_
 FORK_ONLY = {"read_file", "search_code", "edit_file", "file_status", "split_file", "join_functions", "tidy_done",
              "standins_for", "function_brief", "compile_patch", "try_recipes"}
 LTCG_ONLY = {"standins_for"}  # only projects of games built with link-time code generation have harness/ files
+# Polishing and decompiling helpers use disjoint workflows: sending every schema on every turn wastes prompt
+# tokens and invites helpers to call tools outside their task.
+POLISH_ONLY = frozenset({"claim_readable", "make_readable", "tidy_done"})
+READABLE_TOOLS = frozenset({
+    "project_info", "get_function", "get_context", "edit_context", "rename_symbol",
+    "read_data", "get_class", "guess_struct", "list_functions", "add_note",
+    "share_knowledge", "claim_readable", "make_readable", "tidy_done",
+    "search_notes", "find_similar", "guide",
+    "read_file", "search_code", "edit_file", "file_status",
+})
 
 
 def _rom_joins() -> bool:
@@ -404,30 +424,57 @@ def _supports(console, name: str, fork: bool) -> bool:
     return True
 
 
-def tool_names(fork: bool, console=None, ltcg: bool = False, scratch: bool = True) -> list[str]:
+def tool_names(fork: bool, console=None, ltcg: bool = False, scratch: bool = True, task: str = "") -> list[str]:
     """The tools that make sense for a project: forks and ROM projects share the core loop. A game started from
     scratch in project mode has those of ROM projects its console makes work there too (Console.own_tools: PC's
     redraft and search_flags). A tool its console can't do (a project mode's join or boundary, a processor without
     the reader for classes or structs, a compiler map), or a ROM join its engine can't make, isn't offered, so its
-    prompt and schema don't either."""
+    prompt and schema don't either. `task` narrows to a helper's job ('readable': polishing tools only; 'work':
+    omit polishing-only tools; '': all project tools, for manual MCP and legacy callers)."""
     own = console.own_tools if console is not None and scratch else frozenset()
     skip = ROM_ONLY - own if fork else FORK_ONLY
     names = [n for n in HANDLERS if n not in skip and (ltcg or n not in LTCG_ONLY)]
-    return [n for n in names if console is None or _supports(console, n, fork)]
+    names = [n for n in names if console is None or _supports(console, n, fork)]
+    if task == "readable":
+        return [n for n in names if n in READABLE_TOOLS]
+    if task == "work":
+        return [n for n in names if n not in POLISH_ONLY]
+    return names
 
 
-def project_tools(net: RomNetwork, slug: str | None, agent=None, include_disabled: bool = False) -> list[str]:
-    """tool_names for a project (None: no project yet), from the console its settings name, less the optional tools
-    Agents & models turned off for every helper or for `agent` (include_disabled: all of them, for that page)."""
+def _helper_task(net: RomNetwork, slug: str, agent) -> str:
+    """A managed helper's task ('readable' or 'work') from its helpers row, or '' for manual MCP and callers
+    without a managed session."""
+    if agent is None or not getattr(agent, "name", None):
+        return ""
+    try:
+        row = net.store.one("SELECT options FROM helpers WHERE project=? AND name=?", slug, agent.name)
+    except sqlite3.OperationalError:
+        return ""  # an engine without a helper manager (a test, a command) has no helpers table yet
+    if row is None:
+        return ""
+    try:
+        opts = json.loads(row["options"] or "{}")
+    except (TypeError, ValueError):
+        opts = {}
+    return "readable" if isinstance(opts, dict) and opts.get("task") == "readable" else "work"
+
+
+def project_tools(net: RomNetwork, slug: str | None, agent=None, include_disabled: bool = False,
+                  task: str | None = None) -> list[str]:
+    """tool_names for a project (None: no project yet), from the console its settings name, scoped to a managed
+    helper's task when known, less the optional tools Agents & models turned off for every helper or for `agent`
+    (include_disabled: all of them, for that page)."""
+    effective_task = (_helper_task(net, slug, agent) if slug else "") if task is None else task
     if not slug:
-        names = tool_names(False)
+        names = tool_names(False, task=effective_task)
     else:
         fork = bool(net.fork_slug(slug))
         cfg = net.cfg(net._project(slug))
         console = consoles.of(cfg)
         manifest = (net.forks.get(slug)[1].manifest or {}) if fork and cfg.get("origin") == "scratch" else {}
         names = tool_names(fork, console if console.id or console.arch else None, bool(manifest.get("ltcg")),
-                           scratch=cfg.get("origin") == "scratch")
+                           scratch=cfg.get("origin") == "scratch", task=effective_task)
     if include_disabled:
         return names
     from .tool_policy import visible

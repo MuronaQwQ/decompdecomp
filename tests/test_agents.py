@@ -1724,3 +1724,123 @@ def test_clear_log_route_clears_one_helpers_feed(tmp_path):
         missing = client.post("/api/agents/clear-log", json={"id": "9999"}, headers=headers)
         assert missing.status_code == 400
         assert "no such helper" in missing.json()["error"]
+
+
+def test_session_snapshot_exposes_prompt_cache_token_counts(tmp_path):
+    """Session.snapshot exposes the session's accumulated cache_read and cache_write token counts."""
+    net = _game(tmp_path)
+    m = agents.Manager(net, tmp_path, URL)
+    s = m._record("game", "api", "api-cache-1", "Anthropic #1", {"model": "claude-opus-5-5"})
+    snap0 = s.snapshot()
+    assert snap0["cache_read"] == 0 and snap0["cache_write"] == 0
+
+    m.account(s, {"input": 100, "output": 20, "cache_read": 4500, "cache_write": 1200, "turns": 1})
+    m.account(s, {"input": 50, "output": 15, "cache_read": 5700, "cache_write": 0, "turns": 1})
+    snap = s.snapshot()
+    assert snap["cache_read"] == 10200 and snap["cache_write"] == 1200
+    assert snap["tokens"] == 100 + 20 + 4500 + 1200 + 50 + 15 + 5700
+
+
+def test_openrouter_anthropic_wraps_system_prompt_with_cache_control(tmp_path, monkeypatch):
+    """Calling Claude through OpenRouter needs explicit cache_control blocks on the system message; other providers
+    and non-Claude models stay plain strings."""
+    import httpx
+
+    from decompnet.agents import api
+
+    base_msgs = [{"role": "system", "content": "rules and guides"}, {"role": "user", "content": api.SESSION_START}]
+    req = {"model": "anthropic/claude-sonnet-4", "messages": [dict(m) for m in base_msgs]}
+    wrapped = api._with_openrouter_cache("https://openrouter.ai/api/v1", req)
+    assert wrapped["messages"][0]["content"] == [{"type": "text", "text": "rules and guides",
+                                                  "cache_control": {"type": "ephemeral"}}]
+    assert wrapped["messages"][1] == base_msgs[1]
+    assert req["messages"][0]["content"] == "rules and guides"  # original messages stay plain strings
+
+    bare_claude = api._with_openrouter_cache("https://openrouter.ai/api/v1",
+                                             {"model": "claude-opus-4-6", "messages": [dict(m) for m in base_msgs]})
+    assert isinstance(bare_claude["messages"][0]["content"], list)
+
+    for base, model in (("https://openrouter.ai/api/v1", "deepseek/deepseek-chat"),
+                        ("https://api.openai.com/v1", "gpt-5"),
+                        ("https://api.deepseek.com/v1", "deepseek-chat"),
+                        ("http://127.0.0.1:8080/v1", "claude-local")):
+        untouched = api._with_openrouter_cache(base, {"model": model, "messages": [dict(m) for m in base_msgs]})
+        assert untouched["messages"][0]["content"] == "rules and guides", (base, model)
+
+    # End-to-end through API.run on OpenRouter + Claude: system carries combined instructions + prompt + cache_control.
+    _no_agent_settings(monkeypatch)
+    net = _game(tmp_path)
+    m = agents.Manager(net, tmp_path, URL)
+    monkeypatch.setattr(m, "app_instructions", lambda s: "app rules")
+    monkeypatch.setattr(m, "prompt", lambda s: "session prompt")
+    s = m._record("game", "api", "api-or-1", "OpenRouter #1", {
+        "provider": "openrouter", "base_url": "https://openrouter.ai/api/v1",
+        "model": "anthropic/claude-opus-4-6", "api_key": "or-key"})
+    agent, _ = net.local_agent(s.agent_name)
+    seen = []
+
+    def handler(request):
+        seen.append(json.loads(request.content))
+        return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": "done"}}]})
+
+    real = httpx.Client
+    monkeypatch.setattr(httpx, "Client", lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
+    api.API.run(m, s, agent)
+    assert len(seen) == 1
+    assert seen[0]["messages"][0] == {"role": "system", "content": [
+        {"type": "text", "text": "app rules\n\nsession prompt", "cache_control": {"type": "ephemeral"}}]}
+    assert seen[0]["messages"][1] == {"role": "user", "content": api.SESSION_START}
+
+
+def test_fit_system_keeps_room_for_turn_one_on_small_local_contexts(tmp_path, monkeypatch):
+    """On a 16K local model, large embedded up-front guides must not crowd out the first claim: fit_system drops
+    the embedded guides first (preserving the core prompt, knowledge and user instructions) and trims only on
+    extreme tiny windows."""
+    import httpx
+
+    from decompnet.agents import api
+
+    prompt = (
+        "Core session prompt."
+        + api.UP_FRONT_HEADING
+        + ("Guide detail line.\n" * 1200)
+        + "\nWhat agents learned about this game (agreed by different models, or checked by the user):\n- Keep flags."
+        + "\nThe user's instructions for this project (they come first):\nFocus on math first.\n"
+    )
+    # Plenty of room (128K remote): untouched.
+    assert api.fit_system(prompt, 50000) == prompt
+    # Tight 16K local window: drops embedded guides, keeps prompt + knowledge + user instructions.
+    compacted = api.fit_system(prompt, 3000)
+    assert "Core session prompt." in compacted
+    assert "Guide detail line." not in compacted
+    assert "call guide()" in compacted
+    assert "Keep flags." in compacted and "Focus on math first." in compacted
+    # Extreme tiny window: trims safely without crashing.
+    tiny = api.fit_system(prompt, 120)
+    assert len(tiny) <= 120 * api.CHARS_PER_TOKEN + 200
+
+    # End-to-end through API.run on a 16K local server: turn 1 stays well under LOCAL_CONTEXT.
+    _no_agent_settings(monkeypatch)
+    net = _game(tmp_path)
+    m = agents.Manager(net, tmp_path, URL)
+    monkeypatch.setattr(m, "app_instructions", lambda s: "rules")
+    monkeypatch.setattr(m, "prompt", lambda s: prompt)
+    s = m._record("game", "api", "api-local-1", "local #1", {
+        "base_url": "http://127.0.0.1:8080/v1", "model": "local-coder"})
+    agent, _ = net.local_agent(s.agent_name)
+    sent = []
+
+    def handler(request):
+        if request.url.path == "/props":
+            return httpx.Response(200, json={"default_generation_settings": {"n_ctx": api.LOCAL_CONTEXT}})
+        sent.append(json.loads(request.content))
+        return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": "done"}}]})
+
+    real = httpx.Client
+    monkeypatch.setattr(httpx, "Client", lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
+    api.API.run(m, s, agent)
+    assert len(sent) == 1
+    sys_content = sent[0]["messages"][0]["content"]
+    assert "Core session prompt." in sys_content and "Focus on math first." in sys_content
+    assert "Guide detail line." not in sys_content
+    assert api._tokens(sent[0]["messages"]) + api._tokens(sent[0]["tools"]) < api.LOCAL_CONTEXT

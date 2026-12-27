@@ -91,3 +91,149 @@ def test_a_rom_project_without_engine_joins_names_the_engine(tmp_path, monkeypat
                       {"function": "a", "with_function": "b", "reason": "a has no epilogue"})
     assert text.startswith("error: join_functions isn't offered in Nintendo 64 projects")
     assert "the ROM engine can't join functions" in text and "Traceback" not in text
+
+
+@pytest.mark.parametrize("platform,fork", [("n64", False), ("nds", True), ("pc", True)])
+def test_task_scoped_tool_names_narrow_each_helpers_schema(platform, fork):
+    """Decompiling helpers don't need polishing tools, and polishing helpers don't need decompile-only claim,
+    compiler-search, boundary, join or recipe tools; manual MCP (task='') keeps everything."""
+    console = consoles.get(platform)
+    all_tools = set(tools.tool_names(fork, console))
+    work_tools = set(tools.tool_names(fork, console, task="work"))
+    readable_tools = set(tools.tool_names(fork, console, task="readable"))
+
+    assert {"claim_function", "claim_readable", "make_readable"} <= all_tools
+    assert tools.POLISH_ONLY.isdisjoint(work_tools)
+    assert {"claim_function", "compile_and_diff", "release_function"} <= work_tools
+
+    assert {"project_info", "get_function", "claim_readable", "make_readable", "rename_symbol",
+            "read_data", "add_note", "search_notes", "share_knowledge", "guide"} <= readable_tools
+    if fork:
+        assert {"read_file", "search_code", "edit_file", "file_status", "tidy_done"} <= readable_tools
+    else:
+        assert {"get_context", "edit_context"} <= readable_tools
+    decompile_only = {"claim_function", "compile_and_diff", "last_diff", "release_function", "function_brief",
+                      "compile_patch", "try_recipes", "redraft", "split_function", "split_file", "join_functions",
+                      "report_boundary", "compiler_map", "search_flags", "try_compiler", "suggest", "standins_for"}
+    assert decompile_only.isdisjoint(readable_tools)
+    assert {t["function"]["name"] for t in api_tool_schemas(fork=fork, names=list(work_tools))} == work_tools
+    assert {t["function"]["name"] for t in api_tool_schemas(fork=fork, names=list(readable_tools))} == readable_tools
+
+
+def test_project_tools_infers_a_managed_helpers_task_and_keeps_manual_mcp_full(tmp_path):
+    """Managed helpers get task-scoped tools automatically (MCP scoped_tools calls project_tools); manual MCP
+    connections aren't in helpers and keep the full tool list."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from starlette.testclient import TestClient
+
+    from decompnet.app import server, window
+
+    home = tmp_path / ".decomp"
+    home.mkdir()
+    net = RomNetwork(home / "app.db", tmp_path / "ws")
+    root = tmp_path / "ws" / "pc"
+    root.mkdir(parents=True)
+    (root / "objdiff.json").write_text(json.dumps({"units": []}))
+    net.forks._register("pc", "PC", "fork", root,
+                        {"kind": "fork", "platform": "pc", "origin": "scratch", "ready": True}, "x")
+    mcp, manager, security, _quit = server.build(net, home, 6509, "scope-secret")
+    worker = manager._record("pc", "claude", "claude-work-1", "w", {})
+    polisher = manager._record("pc", "claude", "claude-polish-1", "p", {"task": "readable"})
+    work_agent, work_token = net.local_agent(worker.agent_name)
+    polish_agent, polish_token = net.local_agent(polisher.agent_name)
+    manager.assignments[work_agent.id] = "pc"
+    manager.assignments[polish_agent.id] = "pc"
+    client = TestClient(mcp.streamable_http_app(transport_security=security, host="127.0.0.1"),
+                        base_url="http://127.0.0.1:6509",
+                        headers={"User-Agent": window.TOKEN_AGENT + "scope-secret", "X-Decomp": "1"})
+    manual_conn = client.post("/api/manual-mcp", json={"action": "create", "slug": "pc"}).json()
+    manual_agent = net.authenticate(manual_conn["token"])
+
+    work_names = set(tools.project_tools(net, "pc", work_agent))
+    polish_names = set(tools.project_tools(net, "pc", polish_agent))
+    manual_names = set(tools.project_tools(net, "pc", manual_agent))
+
+    assert "claim_function" in work_names and tools.POLISH_ONLY.isdisjoint(work_names)
+    assert {"claim_readable", "make_readable", "tidy_done", "rename_symbol"} <= polish_names
+    assert {"claim_function", "compile_and_diff", "search_flags", "join_functions", "report_boundary",
+            "compile_patch", "try_recipes"}.isdisjoint(polish_names)
+    assert {"claim_function", "claim_readable", "make_readable", "tidy_done"} <= manual_names
+
+    # Verify the MCP tools/list handler returns the exact same task-scoped tool sets.
+    handler = mcp._lowlevel_server._request_handlers["tools/list"].handler
+
+    async def listed(token: str) -> set[str]:
+        ctx = SimpleNamespace(request=SimpleNamespace(headers={"authorization": f"Bearer {token}"}))
+        result = await handler(ctx, None)
+        return {t.name for t in result.tools}
+
+    assert asyncio.run(listed(work_token)) == work_names
+    assert asyncio.run(listed(polish_token)) == polish_names
+    assert asyncio.run(listed(manual_conn["token"])) == manual_names
+
+
+def test_tool_policy_presets_contain_only_real_tools():
+    """Legacy tool names removed from HANDLERS must not linger in tool_policy presets."""
+    from decompnet.app import tool_policy
+
+    real = set(tools.HANDLERS)
+    removed = {"get_candidate", "compile_variants", "get_assembly", "try_local_repairs", "compile_family",
+               "family_targets", "report_candidate_issue", "compiler_experiments", "get_compiler_trial"}
+    assert tool_policy.REQUIRED <= real
+    assert tool_policy.MATCHING <= real
+    assert removed.isdisjoint(tool_policy.MATCHING)
+    for preset, (_, keep) in tool_policy.PRESETS.items():
+        if keep is not None:
+            assert keep <= real, preset
+            assert removed.isdisjoint(keep), preset
+        assert set(tool_policy.preset_disabled(preset)) <= real
+
+
+def test_project_info_deduplicates_knowledge_and_instructions_for_managed_helpers(tmp_path):
+    """Manager.prompt already sends shared knowledge and project instructions at session start; managed helpers
+    calling project_info on turn 1 get a short pointer instead of duplicating kilobytes, while manual MCP and direct
+    project_info calls keep the full text."""
+    net = RomNetwork(tmp_path / "app.db", tmp_path / "ws")
+    with net.store.tx() as db:
+        pid = db.execute("INSERT INTO projects(slug,name,description,arch,big_endian,root,config) VALUES(?,?,?,?,?,?,?)",
+                         ("rom", "ROM", "", "mips", 1, str(tmp_path), json.dumps({
+                             "kind": "rom", "platform": "n64",
+                             "compiler": {"toolchain": "gcc-2.7.2-kmc", "flags": []},
+                             "rom": {"title": "ROM", "game_code": "NROM", "region": "E", "size": 1024}}))).lastrowid
+        db.execute("INSERT INTO context_versions(project_id, version, header, message, created_at) "
+                   "VALUES(?, 1, '', 'seed', 0)", (pid,))
+    manager = agents.Manager(net, tmp_path, "http://127.0.0.1:1/mcp")
+    helper = manager._record("rom", "claude", "claude-managed-1", "m", {})
+    managed_agent, _ = net.local_agent(helper.agent_name)
+    manual_agent, _ = net.local_agent("manual-abcd")
+
+    # Without knowledge or instructions, managed project_info adds no pointer line.
+    plain_managed = tools.call(net, managed_agent, "rom", "project_info", {})
+    assert "already in your session prompt" not in plain_managed and "ROM (NROM, E)" in plain_managed
+
+    net.set_instructions("rom", "Prefer clean structs for player state.")
+    proposer, _ = net.local_agent("claude-opus-1")
+    said = net.knowledge.share(proposer, "rom", "Player velocity is stored in fixed-point Q16.16.")
+    kid = int(said.split("#")[1].split(".")[0])
+    net.knowledge.decide("rom", kid, accept=True)
+
+    direct = tools.project_info(net, "rom")
+    manual = tools.call(net, manual_agent, "rom", "project_info", {})
+    managed = tools.call(net, managed_agent, "rom", "project_info", {})
+
+    for full in (direct, manual):
+        assert "Player velocity is stored in fixed-point Q16.16." in full
+        assert "Prefer clean structs for player state." in full
+    assert "Player velocity is stored in fixed-point Q16.16." not in managed
+    assert "Prefer clean structs for player state." not in managed
+    assert "already in your session prompt" in managed
+    assert "ROM (NROM, E)" in managed
+
+
+def test_fork_compile_and_diff_api_schema_documents_batch_judging():
+    """API helpers in forks should know batch-judging ('a, b, c') works there too, matching FORK_PROMPT."""
+    fn = next(t["function"] for t in api_tool_schemas(fork=True) if t["function"]["name"] == "compile_and_diff")
+    assert "a, b, c" in fn["description"]
+    assert "a, b, c" in fn["parameters"]["properties"]["function"]["description"]

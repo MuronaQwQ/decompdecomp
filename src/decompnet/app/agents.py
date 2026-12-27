@@ -395,6 +395,7 @@ class Session:
                 "todo": self.todo, "until": self.until, "stopped_by": self.stopped_by,
                 "last_message": self.last_message, "runs": self.runs, "restarts": self.restarts, "error": self.error,
                 "started_at": self.started_at, "usd": round(self.usd, 4), "tokens": self.tokens,
+                "cache_read": self.usage.get("cache_read", 0), "cache_write": self.usage.get("cache_write", 0),
                 "feed": feed}
 
 
@@ -1296,7 +1297,7 @@ class Manager:
         def offers(fork: bool, console, **kw) -> set[str]:
             """The tools this helper gets: its console's, less those Agents & models turned off, so the prompt
             never points it at a tool its calls would be refused."""
-            return set(visible(self.net, s.slug, tools.tool_names(fork, console, **kw),
+            return set(visible(self.net, s.slug, tools.tool_names(fork, console, task="work", **kw),
                                SimpleNamespace(name=s.agent_name)))
         ov = self.net.overview(s.slug)
         count = s.options.get("per_session", PER_SESSION)
