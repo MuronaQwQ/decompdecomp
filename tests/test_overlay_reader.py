@@ -82,3 +82,52 @@ def test_judge_passes_caller_context_and_does_not_accept_foreign_helper(helper):
     assert candidate == helper
     assert exact == (helper == b"CCCC")
     assert bool(problems) == (not exact)
+
+
+def test_jtbl_asm_reads_callers_overlay_past_truncated_size():
+    """_jtbl_asm reads from the caller's overlay (not the first at that address) and scans until a word falls
+    outside the function or leaves the overlay, instead of trusting a truncated stored symbol size."""
+    import struct
+
+    from decompnet.app.engine.briefs import BriefMixin
+    from decompnet.rom.symbols import Symbol, SymbolTable
+
+    # Two overlays at 0x80020000: function sits at 0x80020000..0x80020040, jump table at 0x80020040.
+    # The first overlay has a 5th valid entry (0x80020010, also inside fn_second) plus a sentinel, so stepping
+    # past the second overlay's boundary would leak the first overlay's 5th entry without the segment bound check.
+    fn_bytes = bytes(0x40)
+    first_seg = fn_bytes + struct.pack("<6I", 0x80020000, 0x80020004, 0x80020008, 0x8002000C, 0x80020010, 0xDEADBEEF)
+    second_seg = fn_bytes + struct.pack("<4I", 0x80020010, 0x80020014, 0x80020018, 0x8002001C)
+    net = object.__new__(Core)
+    net._roms = {1: (first_seg + second_seg, [
+        Segment("ovl_first", 0, len(first_seg), 0x80020000),
+        Segment("ovl_second", len(first_seg), len(first_seg) + len(second_seg), 0x80020000),
+    ])}
+    net.cfg = lambda proj: {"big_endian": False}
+    # Stored size is truncated to 4 bytes (1 entry), as if taken from a partial or rival overlay symbol.
+    net.symbols = lambda pid: SymbolTable([Symbol("jtbl_80020040", 0x80020040, 4, "jtbl")])
+
+    # Function in second overlay: reads all 4 words and stops cleanly at its overlay boundary.
+    fn_second = {"vram": 0x80020000, "size": 0x40, "rom_offset": len(first_seg),
+                 "asm": "lui $at, %hi(jtbl_80020040)\nlw $t0, %lo(jtbl_80020040)($at)"}
+    assert BriefMixin._jtbl_asm(net, {"id": 1}, fn_second) == [
+        ".section .rodata",
+        "dlabel jtbl_80020040",
+        ".word .L80020010",
+        ".word .L80020014",
+        ".word .L80020018",
+        ".word .L8002001C",
+    ]
+
+    # Function in first overlay: reads its own 5 words and stops before the 0xDEADBEEF sentinel.
+    fn_first = {"vram": 0x80020000, "size": 0x40, "rom_offset": 0,
+                "asm": "lui $at, %hi(jtbl_80020040)\nlw $t0, %lo(jtbl_80020040)($at)"}
+    assert BriefMixin._jtbl_asm(net, {"id": 1}, fn_first) == [
+        ".section .rodata",
+        "dlabel jtbl_80020040",
+        ".word .L80020000",
+        ".word .L80020004",
+        ".word .L80020008",
+        ".word .L8002000C",
+        ".word .L80020010",
+    ]

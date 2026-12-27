@@ -493,27 +493,42 @@ def merge_switch_cases(functions: list[RomFunction], data: list[DataSymbol], ima
                        big_endian: bool) -> list[RomFunction]:
     """spimdisasm can end a function with a switch at its first return and make each later case a function of its
     own: it does with EE-GCC 3.2, which loads the jump table with `addiu %lo(jtbl)` and then `lw 0(reg)`. A function
-    or piece right after one whose jump table points at it is a case of that switch: put it back. Pieces nothing
-    claims are left out, as before. `functions` by address."""
-    tables = {d.name: d for d in data if d.kind == "jtbl" and d.rom is not None and d.size >= 4}
+    or piece right after one whose jump table points at it is a case of that switch: put it back. In overlays that
+    share an address, spimdisasm can also emit a real function reached only from another overlay's jump table as a
+    `jlabel` piece: restore it unless a jump table in its own overlay points at it. Other unclaimed pieces are left
+    out, as before. `functions` by address."""
     fmt = ">I" if big_endian else "<I"
+    tables = {
+        (d.name, d.rom - d.vram): {w for (w,) in struct.iter_unpack(fmt, image[d.rom:d.rom + d.size // 4 * 4])}
+        for d in data if d.kind == "jtbl" and d.rom is not None and d.size >= 4
+    }
+    cases: dict[int, set[int]] = {}
+    for (_, offset), entries in tables.items():
+        cases.setdefault(offset, set()).update(entries)
+    names = {fn.name for fn in functions}
     out: list[RomFunction] = []
-    targets: set[int] = set()  # where the last function's jump tables point
+    # Track the previous function per segment so interleaved overlays at one address still merge their own cases.
+    last: dict[str, tuple[RomFunction, set[int]]] = {}
     for fn in functions:
-        prev = out[-1] if out else None
-        if prev and prev.segment == fn.segment and fn.vram == prev.vram + prev.size and fn.vram in targets:
+        offset = fn.rom - fn.vram
+        prev, targets = last.get(fn.segment, (None, ()))
+        if prev and fn.vram == prev.vram + prev.size and fn.vram in targets:
             prev.lines += fn.lines
             prev.labels |= fn.labels | {fn.vram}
             continue
         if fn.piece:
-            continue
+            if not (fn.segment.startswith("ovl_") and fn.vram not in cases.get(offset, ())):
+                continue
+            # A jump table from another overlay at the same address can turn this real function into a jlabel piece.
+            fn.piece, fn.name = False, f"func_{fn.vram:08X}"
+            if fn.name in names:
+                fn.name = f"{fn.segment}_{fn.name}"
+            names.add(fn.name)
         out.append(fn)
         targets = set()
         for name in {m for ln in fn.lines for m in re.findall(r"jtbl_[0-9A-Fa-f]{8}", ln.operands)}:
-            t = tables.get(name)
-            if t is not None:
-                raw = image[t.rom:t.rom + t.size]
-                targets |= {w for (w,) in struct.iter_unpack(fmt, raw[:len(raw) // 4 * 4]) if w > fn.vram}
+            targets |= {w for w in tables.get((name, offset), ()) if w > fn.vram}
+        last[fn.segment] = (fn, targets)
     return out
 
 

@@ -122,10 +122,11 @@ def test_embedded_overlay_keeps_preceding_jump_tables(tmp_path):
     # 12 bytes of leading zeros before table_1 must NOT be pulled in
     archive = filler + bytes(12) + tables + code + filler
     table_start = len(filler) + 12
+    code_start = table_start + len(tables)
     table_vram = OVERLAY_AT - len(tables)
 
     assert overlays.embedded(archive, [(0x00100000, 0x00150000)]) == [
-        (table_start, table_start + len(tables) + len(code), table_vram)
+        (table_start, table_start + len(tables) + len(code), table_vram, len(tables))
     ]
 
     image = _iso({"SLUS_999.99": b"\x7fELF", "AREAS.DAT": archive})
@@ -133,7 +134,7 @@ def test_embedded_overlay_keeps_preceding_jump_tables(tmp_path):
     assert len(found) == 1
     name, blob, vram, code_at, sections = found[0]
     assert (name, vram, code_at, sections) == (
-        f"areas_{table_start:x}", table_vram, len(tables), [(0, "rodata"), (len(tables), "c")]
+        f"areas_{code_start:x}", table_vram, len(tables), [(0, "rodata"), (len(tables), "c")]
     )
     assert blob == tables + code
 
@@ -159,7 +160,7 @@ def test_embedded_overlay_jump_table_boundaries():
     # Fewer than TABLE_MIN pointers right before the code are ignored.
     archive_stray = filler + stray + code + filler
     assert overlays.embedded(archive_stray, [(0x00100000, 0x00150000)]) == [
-        (len(filler) + len(stray), len(filler) + len(stray) + len(code), OVERLAY_AT)
+        (len(filler) + len(stray), len(filler) + len(stray) + len(code), OVERLAY_AT, 0)
     ]
 
     # A zero gap larger than TABLE_PAD stops before an earlier unrelated table.
@@ -167,7 +168,7 @@ def test_embedded_overlay_jump_table_boundaries():
     archive_gap = filler + earlier + bytes(overlays.TABLE_PAD + 4) + real_table + code + filler
     start = len(filler) + len(earlier) + overlays.TABLE_PAD + 4
     assert overlays.embedded(archive_gap, [(0x00100000, 0x00150000)]) == [
-        (start, start + len(real_table) + len(code), OVERLAY_AT - len(real_table))
+        (start, start + len(real_table) + len(code), OVERLAY_AT - len(real_table), len(real_table))
     ]
 
     # Overlapping `known` blocks extending into that range without dropping the overlay itself.
@@ -175,18 +176,18 @@ def test_embedded_overlay_jump_table_boundaries():
     archive_known = filler + six_entry + code + filler
     known = [(0x00100000, 0x00150000), (OVERLAY_AT - len(six_entry), OVERLAY_AT - 12)]
     assert overlays.embedded(archive_known, known) == [
-        (len(filler) + len(six_entry) - 12, len(filler) + len(six_entry) + len(code), OVERLAY_AT - 12)
+        (len(filler) + len(six_entry) - 12, len(filler) + len(six_entry) + len(code), OVERLAY_AT - 12, 12)
     ]
 
     # When `known` leaves fewer than TABLE_MIN words, none are pulled in.
     known_tight = [(0x00100000, 0x00150000), (OVERLAY_AT - len(six_entry), OVERLAY_AT - 4)]
     assert overlays.embedded(archive_known, known_tight) == [
-        (len(filler) + len(six_entry), len(filler) + len(six_entry) + len(code), OVERLAY_AT)
+        (len(filler) + len(six_entry), len(filler) + len(six_entry) + len(code), OVERLAY_AT, 0)
     ]
 
     # `ram` lower bound stops extending below ram[0].
     assert overlays.embedded(archive_known, [(0x00100000, 0x00150000)], ram=(OVERLAY_AT - 12, 0x02000000)) == [
-        (len(filler) + len(six_entry) - 12, len(filler) + len(six_entry) + len(code), OVERLAY_AT - 12)
+        (len(filler) + len(six_entry) - 12, len(filler) + len(six_entry) + len(code), OVERLAY_AT - 12, 12)
     ]
 
     # Previous overlay's `end` (`limit`) stops scanning backward into it.

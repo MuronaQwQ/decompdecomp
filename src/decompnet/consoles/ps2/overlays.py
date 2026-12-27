@@ -109,9 +109,10 @@ def _table_start(data: bytes, code_start: int, file_base: int, end: int, limit: 
     """Where jump tables immediately before an overlay's first function begin (or `code_start` if none).
 
     Some PS1 linkers place .rodata (switch jump tables) right before .text in an overlay, possibly padded to an
-    alignment boundary with a few zero words. Stops before any unrelated word, padding gap, `limit`, or `known`."""
+    alignment boundary with a few zero words. Stops before any unrelated word, padding gap, `limit`, or `known`.
+    shortcut: jump tables separated by non-pointer data only keep the trailing tables."""
     code_vram, end_vram = file_base + code_start, file_base + end
-    floor = max(limit, code_start & 3)  # keep 4-byte alignment relative to code_start
+    floor = limit
 
     def _is_target(at: int) -> bool:
         w = struct.unpack_from("<I", data, at)[0]
@@ -140,9 +141,14 @@ def _table_start(data: bytes, code_start: int, file_base: int, end: int, limit: 
     return found
 
 
-def _embedded_with_code(data: bytes, known: list[tuple[int, int]],
-                        ram: tuple[int, int] = RAM) -> list[tuple[int, int, int, int]]:
-    """Like `embedded`, also returning `code_at` (offset of the first function inside `data[start:end]`)."""
+def embedded(data: bytes, known: list[tuple[int, int]],
+             ram: tuple[int, int] = RAM) -> list[tuple[int, int, int, int]]:
+    """(start, end, load address, code_at) in an archive file of the overlays it holds: its stretches of code (returns
+    and stack frames close together), each placed by its own calls; neighbours that agree where the file's first byte
+    would be are one overlay, with what lies between them (its jump tables, strings). Jump tables immediately before
+    an overlay's first function are included (`code_at` is the offset of the first function inside `data[start:end]`).
+    The same code twice is kept once. shortcut: an overlay ends at its last function; its data after that stays out
+    (its code refers to it by address), until a game needs its jump tables there."""
     marks = [m.start() for m in _MARK.finditer(data) if m.start() % 4 == 0]
     stretches, cur = [], []
     for at in marks:
@@ -174,22 +180,12 @@ def _embedded_with_code(data: bytes, known: list[tuple[int, int]],
         table_start = _table_start(data, start, file_base, end, prev_end, known, ram)
         vram = file_base + table_start
         key = (vram, data[table_start:end])
-        if key in seen or any(a < file_base + end and vram < b for a, b in known):
+        if key in seen:
             continue
         seen.add(key)
         prev_end = end
         out.append((table_start, end, vram, start - table_start))
     return out
-
-
-def embedded(data: bytes, known: list[tuple[int, int]], ram: tuple[int, int] = RAM) -> list[tuple[int, int, int]]:
-    """(start, end, load address) in an archive file of the overlays it holds: its stretches of code (returns and
-    stack frames close together), each placed by its own calls; neighbours that agree where the file's first byte
-    would be are one overlay, with what lies between them (its jump tables, strings). Jump tables immediately before
-    an overlay's first function are included. The same code twice is kept once. shortcut: an overlay ends at its
-    last function; its data after that stays out (its code refers to it by address), until a game needs its jump
-    tables there."""
-    return [(start, end, vram) for start, end, vram, _ in _embedded_with_code(data, known, ram)]
 
 
 def find(disc, boot: str, main: tuple[int, int], ram: tuple[int, int] = RAM) -> list[tuple]:
@@ -210,12 +206,14 @@ def find(disc, boot: str, main: tuple[int, int], ram: tuple[int, int] = RAM) -> 
             returns = sum(disc.read(lba + at // 2048, min(CHUNK, size - at)).count(JR_RA_LE) for at in range(0, size, CHUNK))
             if returns >= ARCHIVE_LEAST:  # an archive with code inside
                 data = disc.read(lba, size)
-                for start, end, vram, code_at in _embedded_with_code(data, [main], ram):
+                for start, end, vram, code_at in embedded(data, [main], ram):
+                    # Name by the first function's offset so older saves keep matching overlays with prepended tables.
+                    ovl_name = f"{name}_{start + code_at:x}"
                     if code_at:
-                        out.append((f"{name}_{start:x}", data[start:end], vram, code_at,
+                        out.append((ovl_name, data[start:end], vram, code_at,
                                     [(0, "rodata"), (code_at, "c")]))
                     else:
-                        out.append((f"{name}_{start:x}", data[start:end], vram, 0))
+                        out.append((ovl_name, data[start:end], vram, 0))
                 names.add(name)
             continue
         data = disc.read(lba, size)

@@ -86,23 +86,39 @@ def _code_bytes(size: int) -> bytes:
 
 
 def test_a_full_game_referencing_a_demo_is_not_replaced():
-    """A full PS1 game whose boot program mentions a bonus demo .EXE (smaller or larger than the game itself) must
-    stay on the boot program instead of switching to the demo."""
-    boot_body = _code_bytes(exe.LOADER_CODE_MAX + 0x4000) + b"cdrom:\\BONUS\\DEMO.EXE;1\0"
-    boot = _exe(boot_body.ljust(0x18000, b"\0"))
-    smaller_demo = _exe(_code_bytes(exe.LOADER_CODE_MAX + 0x1000))
-    larger_demo = _exe(_code_bytes(exe.LOADER_CODE_MAX + 0x10000))
+    """A full PS1 game whose boot program mentions a bonus demo .EXE with less than twice its code must stay on the
+    boot program instead of switching to the demo."""
+    boot = _exe(_code_bytes(0x14000) + b"cdrom:\\BONUS\\DEMO.EXE;1\0")
+    smaller_demo = _exe(_code_bytes(0x11000))
+    larger_demo = _exe(_code_bytes(0x20000))  # bigger than the game, but still under 2x its code
     for demo_exe in (smaller_demo, larger_demo):
         disc = _iso({"SYSTEM.CNF": b"BOOT = cdrom:\\SLUS_123.45;1\r\n", "SLUS_123.45": boot,
                      "DEMO.EXE": demo_exe})
         picked = PS1.read_game(disc)
         assert picked.data == boot and "program" not in picked.info
 
-    # Even when a game's code fits under LOADER_CODE_MAX, a similarly sized demo must not replace it.
-    small_boot = _exe(_code_bytes(0xA000) + b"cdrom:\\DEMO.EXE;1\0")
-    similar_demo = _exe(_code_bytes(0xB000))
-    disc = _iso({"SYSTEM.CNF": b"BOOT = cdrom:\\SLUS_123.45;1\r\n", "SLUS_123.45": small_boot, "DEMO.EXE": similar_demo})
-    assert PS1.read_game(disc).data == small_boot
+
+def test_a_large_loader_leads_to_a_game_with_twice_its_code():
+    """A loader whose code is over 64 KiB still leads to the game when the game has at least twice as much code."""
+    loader = _exe(_code_bytes(0x14000) + b"cdrom:\\GAME.EXE;1\0")
+    game = _exe(_code_bytes(0x2C000))
+    disc = _iso({"SYSTEM.CNF": b"BOOT = cdrom:\\SLUS_123.45;1\r\n", "SLUS_123.45": loader, "GAME.EXE": game})
+    picked = PS1.read_game(disc)
+    assert picked.data == game and picked.info["program"] == "GAME.EXE"
+
+
+def test_a_large_intro_exe_does_not_hide_the_real_game():
+    """When a loader names both a huge data-heavy intro .EXE and the real game .EXE, filtering each candidate first
+    keeps the game instead of stopping at the intro."""
+    picture = struct.pack("<3I", 0x80008000, 0x6F726463, 0x10101010) * 16000  # ~192 KiB of non-code pixels
+    loader = _exe(_code_bytes(0x4000) + b"cdrom:\\INTRO.EXE;1\0cdrom:\\GAME.EXE;1\0")
+    intro = _exe(picture + _code_bytes(0x2000))  # largest file, but less code than the loader
+    game = _exe(_code_bytes(0x18000))  # smaller file than intro, >= 2x the loader's code
+    assert len(intro) > len(game)
+    disc = _iso({"SYSTEM.CNF": b"BOOT = cdrom:\\SLUS_123.45;1\r\n", "SLUS_123.45": loader,
+                 "INTRO.EXE": intro, "GAME.EXE": game})
+    picked = PS1.read_game(disc)
+    assert picked.data == game and picked.info["program"] == "GAME.EXE"
 
 
 def test_a_splash_loader_with_a_big_picture_leads_to_the_game():
@@ -115,6 +131,71 @@ def test_a_splash_loader_with_a_big_picture_leads_to_the_game():
     disc = _iso({"SYSTEM.CNF": b"BOOT = cdrom:\\SLUS_123.45;1\r\n", "SLUS_123.45": loader, "GAME.EXE": game})
     picked = PS1.read_game(disc)
     assert picked.data == game and picked.info["program"] == "GAME.EXE"
+
+
+def _switch_overlay(ovl_addr: int, targets: list[int], cases: list[list[int]],
+                    after_funcs: list[list[int]] = ()) -> tuple[bytes, int]:
+    """Minimal little-endian overlay with a leading .rodata jump table and a switch function referencing it."""
+    table = struct.pack(f"<{len(targets)}I", *targets)
+    hi = (ovl_addr + 0x8000) >> 16
+    lo = ovl_addr & 0xFFFF
+    if lo >= 0x8000:
+        lo -= 0x10000
+    words = [
+        0x3C020000 | hi,             # lui v0, %hi(ovl_addr)
+        0x00041880,                  # sll v1, a0, 2
+        0x00431021,                  # addu v0, v0, v1
+        0x8C420000 | (lo & 0xFFFF),  # lw v0, %lo(ovl_addr)(v0)
+        0x00000000,                  # nop
+        0x00400008,                  # jr v0
+        0x00000000,                  # nop
+    ]
+    for case in cases:
+        words += case
+    for fn in after_funcs:
+        words += fn
+    return table + struct.pack(f"<{len(words)}I", *words), len(table)
+
+
+@pytest.mark.parametrize("ovl_addr,in_padding", [
+    (0x80040000, False),  # clear of the main program: verifies cross-overlay jlabel restoration & case merging
+    (0x80020000, True),   # inside main's trailing zero padding: verifies _trim_padding keeps jtbl_ symbols
+])
+def test_splat_two_overlays_at_one_address_with_jump_tables(tmp_path, ovl_addr, in_padding):
+    """Real splat split of two PS1 overlays sharing one address, each with a leading jump table."""
+    from decompnet.rom import Picked, split
+
+    main_code = _overlay(LOAD, 12)
+    main_exe = _exe(main_code.ljust(0x20000, b"\0"), load=LOAD)  # padded to 0x80030000
+    (tmp_path / "game.exe").write_bytes(main_exe)
+
+    code_at = ovl_addr + 0x10
+    case_addrs = [code_at + 0x1C + 12 * i for i in range(4)]
+    case_blocks = [[0x24020000 | i, 0x03E00008, 0] for i in range(4)]
+    standalone = [0x27BDFFE8, 0xAFBF0014, 0x0C000000 | ((LOAD >> 2) & 0x03FFFFFF), 0,
+                  0x8FBF0014, 0x27BD0018, 0x03E00008, 0]
+    # Overlay A's 4th table entry targets case_addrs[3], where overlay B puts a separate standalone function.
+    ovl_a, off_a = _switch_overlay(ovl_addr, case_addrs, case_blocks)
+    ovl_b, off_b = _switch_overlay(ovl_addr, [*case_addrs[:3], case_addrs[0]], case_blocks[:3], [standalone])
+
+    picked = Picked("ps", main_exe, "game.exe", {}, False, overlays=[
+        ("a", ovl_a, ovl_addr, off_a, [(0, "rodata"), (off_a, "c")]),
+        ("b", ovl_b, ovl_addr, off_b, [(0, "rodata"), (off_b, "c")]),
+    ])
+    res = split.split_rom(tmp_path, "game.exe", PS1, picked, log=lambda *_: None)
+
+    jtbls = [s for s in res.data if s.vram == ovl_addr]
+    assert [(s.name, s.kind, s.size) for s in jtbls] == [
+        (f"jtbl_{ovl_addr:08X}", "jtbl", 16),
+        (f"jtbl_{ovl_addr:08X}", "jtbl", 16),
+    ]
+    ovl_a_fns = [(f.vram, f.size, f.piece) for f in res.functions if f.segment == "ovl_a"]
+    ovl_b_fns = [(f.vram, f.size, f.piece) for f in res.functions if f.segment == "ovl_b"]
+    assert ovl_a_fns == [(code_at, 0x4C, False)]
+    assert ovl_b_fns == [(code_at, 0x40, False), (case_addrs[3], 0x20, False)]
+    if in_padding:
+        main_seg = next(s for s in res.segments if s.name == "main")
+        assert main_seg.vram + (main_seg.rom_end - main_seg.rom_start) < ovl_addr
 
 
 def test_an_overlay_in_the_programs_trailing_zero_padding_is_kept():

@@ -31,6 +31,7 @@ HEADERS_KEPT = 16  # header versions whose declarations are kept read
 STALE_BATCH = 500  # functions whose assembly is read at a time, looking for drafts to make again
 VTABLE_HEADER_BYTES = 8  # before a C++ vtable's functions: an offset and the type information (classes.py)
 MAX_SHOWN_FIELDS = 32  # of a class, in a method's draft (get_class has them all)
+MAX_JTBL_ENTRIES = 1024  # cap when scanning jump table entries without trusting a possibly truncated symbol size
 
 
 class BriefMixin:
@@ -219,19 +220,38 @@ class BriefMixin:
 
     def _jtbl_asm(self, proj, fn) -> list[str]:
         out = [".section .rodata"]
-        read = self.reader(proj)
+        read = self.reader(proj, fn)
         syms = self.symbols(proj["id"])
+        fmt = ">I" if self.cfg(proj).get("big_endian", True) else "<I"
+        lo, hi = fn["vram"], fn["vram"] + fn["size"]
+        # If the table starts inside the caller's own segment, never scan past its end into a longer rival overlay.
+        segs = self._rom(proj)[1] if fn["rom_offset"] is not None else ()
+        own = [s for s in segs if s.contains(lo, fn["size"]) and s.rom_start + lo - s.vram == fn["rom_offset"]]
         for m in sorted(set(re.findall(r"jtbl_([0-9A-F]{8})", fn["asm"]))):
             addr = int(m, 16)
-            sym = syms.by_addr.get(addr)
-            size = sym.size if sym and sym.size else 0
-            data = read(addr, size) if size else None
-            if not data:
+            limit = next((s for s in own if s.contains(addr, 4)), None)
+            words = []
+            for i in range(MAX_JTBL_ENTRIES):
+                at = addr + 4 * i
+                if limit is not None and not limit.contains(at, 4):
+                    break
+                try:
+                    raw = read(at, 4)
+                except NetworkError:
+                    # Stepping past the end of the caller's overlay can hit another overlay at the same addresses.
+                    if words:
+                        break
+                    raise
+                if not raw or len(raw) < 4:
+                    break
+                (w,) = struct.unpack(fmt, raw)
+                if not lo <= w < hi:
+                    break
+                words.append(w)
+            if not words:
                 continue
             out.append(f"dlabel {syms.label(addr)}")
-            fmt = ">I" if self.cfg(proj).get("big_endian", True) else "<I"
-            for (w,) in struct.iter_unpack(fmt, data[:len(data) // 4 * 4]):
-                out.append(f".word .L{w:08X}" if fn["vram"] <= w < fn["vram"] + fn["size"] else f".word 0x{w:08X}")
+            out.extend(f".word .L{w:08X}" for w in words)
         return out
 
     def get_context(self, project: str | None, function: str | None = None) -> str:
