@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import stat
 import struct
 import threading
 from pathlib import Path
@@ -541,7 +543,7 @@ def test_link_tries_all_todo_together_for_mutual_dependencies(tmp_path, monkeypa
 
 
 def test_link_clears_old_failures_after_successful_link_keeping_current_round(tmp_path, monkeypatch):
-    """Linking b.c clears older failure a.c while preserving c.c which failed in the current round."""
+    """Linking b.c keeps current-round error texts, clears skip fingerprints, and retries a.c in the next round."""
     net, slug, _proj, fp, rep = _make_dtk_fork(tmp_path, ["src/a.c", "src/b.c", "src/c.c"])
     conf = fp.root / "configure.py"
     rep_holder = [dict(units=[rep["units"][0]])]
@@ -549,22 +551,74 @@ def test_link_clears_old_failures_after_successful_link_keeping_current_round(tm
     def verify(self, log=lambda *_: None):
         states = self._states_in(conf.read_text(encoding="utf-8"))
         active = sorted(s for s, (st, _, _) in states.items() if st == "Matching")
-        if active == [] or active == ["src/b.c"]:
+        # a.c needs b.c to be linked; c.c can never link.
+        if active in ([], ["src/b.c"], ["src/a.c", "src/b.c"]):
             return True, "ok"
         return False, "FAILED: mismatch"
 
     _stub_fork_build(monkeypatch, fp, rep, verify)
     monkeypatch.setattr(fork_project.ForkProject, "report", lambda self, **kw: rep_holder[0])
 
+    # Round 1: only a.c is ready; fails alone.
     r1 = net.forks.link(slug, log=lambda *_: None)
     assert r1["linked"] == [] and list(r1["failed"]) == ["src/a.c"]
 
+    # Round 2: b.c and c.c become ready too; all three fail together, a.c fails before b.c links, c.c fails.
     rep_holder[0] = rep
     r2 = net.forks.link(slug, log=lambda *_: None)
-    assert r2["linked"] == ["src/b.c"] and list(r2["failed"]) == ["src/c.c"]
+    assert r2["linked"] == ["src/b.c"] and list(r2["failed"]) == ["src/a.c", "src/c.c"]
     cfg2 = net.forks.get(slug)[2]
-    assert list(cfg2["link_failed"]) == ["src/c.c"]
-    assert list(cfg2["link_failed_keys"]) == ["src/c.c"]
+    assert list(cfg2["link_failed"]) == ["src/a.c", "src/c.c"]
+    assert cfg2["link_failed_keys"] == {}
+
+    # Round 3: b.c is now linked, so a.c is retried and links instead of being skipped; c.c still fails.
+    r3 = net.forks.link(slug, log=lambda *_: None)
+    assert r3["linked"] == ["src/a.c"] and list(r3["failed"]) == ["src/c.c"]
+    cfg3 = net.forks.get(slug)[2]
+    assert list(cfg3["link_failed"]) == ["src/c.c"]
+    assert cfg3["link_failed_keys"] == {}
+
+    # Round 4 records c.c's fingerprint on the unchanged ready set; Round 5 skips it.
+    r4 = net.forks.link(slug, log=lambda *_: None)
+    assert r4["linked"] == [] and list(r4["failed"]) == ["src/c.c"]
+    r5 = net.forks.link(slug, log=lambda *_: None)
+    assert r5 == {"linked": [], "failed": {}, "skipped": 1}
+
+
+def test_link_retries_coupled_pair_when_blocking_candidate_stops_being_ready(tmp_path, monkeypatch):
+    """When a.c and b.c only link together and a broken c.c blocks all three, dropping c.c retries the pair."""
+    net, slug, _proj, fp, rep = _make_dtk_fork(tmp_path, ["src/a.c", "src/b.c", "src/c.c"])
+    conf = fp.root / "configure.py"
+    rep_holder = [rep]
+    verify_calls = [0]
+
+    def verify(self, log=lambda *_: None):
+        verify_calls[0] += 1
+        states = self._states_in(conf.read_text(encoding="utf-8"))
+        active = sorted(s for s, (st, _, _) in states.items() if st == "Matching")
+        if active in ([], ["src/a.c", "src/b.c"]):
+            return True, "ok"
+        return False, "FAILED: unresolved symbol"
+
+    _stub_fork_build(monkeypatch, fp, rep, verify)
+    monkeypatch.setattr(fork_project.ForkProject, "report", lambda self, **kw: rep_holder[0])
+
+    # Round 1: [a, b, c] fails together and each fails alone.
+    r1 = net.forks.link(slug, log=lambda *_: None)
+    assert r1["linked"] == [] and sorted(r1["failed"]) == ["src/a.c", "src/b.c", "src/c.c"]
+
+    # Round 2: ready list unchanged -> all three skipped with zero verify calls.
+    verify_calls[0] = 0
+    r2 = net.forks.link(slug, log=lambda *_: None)
+    assert r2 == {"linked": [], "failed": {}, "skipped": 3}
+    assert verify_calls[0] == 0
+
+    # c.c stops being ready -> ready list changes to [a.c, b.c], so both are retried and link together!
+    rep_holder[0] = {"units": rep["units"][:2]}
+    r3 = net.forks.link(slug, log=lambda *_: None)
+    assert r3["linked"] == ["src/a.c", "src/b.c"] and r3["failed"] == {}
+    assert net.forks.get(slug)[2]["link_failed"] == {}
+    assert net.forks.get(slug)[2]["link_failed_keys"] == {}
 
 
 def test_check_clears_link_failures_and_cursor(tmp_path, monkeypatch):
@@ -619,17 +673,121 @@ def test_link_trial_backup_restores_after_crash_and_cleans_up(tmp_path, monkeypa
     backup.parent.mkdir(parents=True, exist_ok=True)
     backup.write_bytes(original)
     dirty = fp.marked_matching(original.decode("utf-8"), ["src/a.c"], "GABC01")
-    conf.write_text(dirty, encoding="utf-8")
+    conf.write_bytes(dirty.encode("utf-8"))
     monkeypatch.setattr(fork_project.ForkProject, "report", lambda self, **kw: {"units": []})
     net.forks.link(slug, log=lambda *_: None)
     assert conf.read_bytes() == original and not backup.exists()
 
     # check() also restores from a lingering backup.
     backup.write_bytes(original)
-    conf.write_text(dirty, encoding="utf-8")
+    conf.write_bytes(dirty.encode("utf-8"))
     monkeypatch.setattr(ForkEngine, "link_soon", lambda self, *a, **kw: None)
     net.forks.check(slug, log=lambda *_: None)
     assert conf.read_bytes() == original and not backup.exists()
+
+
+def test_restore_link_trial_preserves_edits_made_after_quit(tmp_path, monkeypatch):
+    """After an abrupt quit, _restore_link_trial undoes only the trial's marks and keeps newer configure.py edits."""
+    net, slug, _proj, fp, _rep = _make_dtk_fork(
+        tmp_path, ["src/already.c", "src/trial.c", "src/multi.c"], matching={"src/already.c"},
+    )
+    conf = fp.root / "configure.py"
+    backup = net.forks._link_trial_path(fp)
+    backup.parent.mkdir(parents=True, exist_ok=True)
+    before_trial = conf.read_bytes()
+
+    # Case 1: user reverted configure.py with git after a quit and added uncommitted flags.
+    backup.write_bytes(before_trial)
+    edited_reverted = before_trial.decode("utf-8").replace(
+        'objects = [', 'EXTRA_FLAGS = ["-O4"]\nobjects = [',
+    )
+    conf.write_bytes(edited_reverted.encode("utf-8"))
+    monkeypatch.setattr(fork_project.ForkProject, "check_target", lambda self: "build/ok")
+    monkeypatch.setattr(fork_project.ForkProject, "build_problem", lambda self: None)
+    logs: list[str] = []
+    net.forks.preflight(slug, log=logs.append)
+    assert conf.read_bytes() == edited_reverted.encode("utf-8")
+    assert not backup.exists()
+    assert not any("restored configure.py" in m for m in logs)
+
+    # Case 2: trial left Matching and MatchingFor marks on disk, AND user edited configure.py on top of it
+    # (adding flags and a new Matching entry). Only the trial's marks go back to NonMatching.
+    backup.write_bytes(before_trial)
+    edited_on_trial = (
+        before_trial.decode("utf-8")
+        .replace('Object(NonMatching, "trial.c")', 'Object(Matching, "trial.c")')
+        .replace('Object(NonMatching, "multi.c")', 'Object(MatchingFor("GABC01"), "multi.c")')
+        .replace('objects = [', 'EXTRA_FLAGS = ["-O4"]\nobjects = [\n    Object(Matching, "added.c"),')
+    )
+    conf.write_bytes(edited_on_trial.encode("utf-8"))
+    logs.clear()
+    net.forks.preflight(slug, log=logs.append)
+    after = conf.read_text(encoding="utf-8")
+    assert 'EXTRA_FLAGS = ["-O4"]' in after
+    states = fp._states_in(after)
+    assert states["src/already.c"][0] == "Matching"
+    assert states["src/added.c"][0] == "Matching"
+    assert states["src/trial.c"][0] == "NonMatching"
+    assert states["src/multi.c"][0] == "NonMatching"
+    assert not backup.exists()
+    assert any("restored configure.py" in m for m in logs)
+
+
+def test_link_restore_preserves_configure_py_mode(tmp_path, monkeypatch):
+    """Both link() rollback and crash-trial recovery preserve configure.py's file mode before os.replace."""
+    net, slug, _proj, fp, rep = _make_dtk_fork(tmp_path, ["src/a.c"])
+    conf = fp.root / "configure.py"
+    if os.name != "nt":
+        conf.chmod(0o755)
+    original = conf.read_bytes()
+
+    events: list[tuple[str, Path, Path]] = []
+    real_copymode = shutil.copymode
+    real_replace = os.replace
+
+    def spy_copymode(src, dst, *a, **kw):
+        events.append(("copymode", Path(src), Path(dst)))
+        return real_copymode(src, dst, *a, **kw)
+
+    def spy_replace(src, dst, *a, **kw):
+        if Path(dst) == conf:
+            events.append(("replace", Path(src), Path(dst)))
+        return real_replace(src, dst, *a, **kw)
+
+    monkeypatch.setattr("decompnet.app.forkengine.shutil.copymode", spy_copymode)
+    monkeypatch.setattr("decompnet.app.forkengine.os.replace", spy_replace)
+
+    def verify_fail(self, log=lambda *_: None):
+        states = self._states_in(conf.read_text(encoding="utf-8"))
+        if states.get("src/a.c", ("",))[0] == "Matching":
+            return False, "FAILED: mismatch"
+        return True, "ok"
+
+    _stub_fork_build(monkeypatch, fp, rep, verify_fail)
+
+    # Path 1: failed link() round restores configure.py in finally.
+    res = net.forks.link(slug, log=lambda *_: None)
+    assert res["linked"] == [] and conf.read_bytes() == original
+    assert len(events) == 2
+    assert events[0][0] == "copymode" and events[0][1] == conf
+    assert events[1] == ("replace", events[0][2], conf)
+    if os.name != "nt":
+        assert stat.S_IMODE(conf.stat().st_mode) == 0o755
+
+    # Path 2: _restore_link_trial restores trial marks after a crash.
+    events.clear()
+    backup = net.forks._link_trial_path(fp)
+    backup.parent.mkdir(parents=True, exist_ok=True)
+    backup.write_bytes(original)
+    dirty = fp.marked_matching(original.decode("utf-8"), ["src/a.c"], "GABC01")
+    conf.write_bytes(dirty.encode("utf-8"))
+    assert net.forks._restore_link_trial(fp) is True
+    assert conf.read_bytes() == original
+    assert len(events) == 2
+    assert events[0][0] == "copymode" and events[0][1] == conf
+    assert events[1] == ("replace", events[0][2], conf)
+    if os.name != "nt":
+        assert stat.S_IMODE(conf.stat().st_mode) == 0o755
 
 
 def test_link_rechecks_and_clears_baseline_broken_when_nothing_fresh_or_todo(tmp_path, monkeypatch):
@@ -659,7 +817,7 @@ def test_link_rechecks_and_clears_baseline_broken_when_nothing_fresh_or_todo(tmp
     monkeypatch.setattr(fork_project.ForkProject, "report", lambda self, **kw: rep)
     verify_ok[0] = False
     splits_entries = net.forks._splits_entries(fp, net.forks.get(slug)[2])
-    key = net.forks._link_key(fp, "src/a.c", splits_entries)
+    key = net.forks._link_key(fp, "src/a.c", splits_entries, ["src/a.c"])
     net.forks._update_cfg(proj, lambda c: c.update({
         "link_failed": {"src/a.c": "old"},
         "link_failed_keys": {"src/a.c": key},

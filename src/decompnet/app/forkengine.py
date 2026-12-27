@@ -1623,7 +1623,7 @@ class ForkEngine:
                 f"{hint}\n{_tail(out)}")
 
     def _recheck_baseline(self, proj, fp: ForkProject) -> dict | None:
-        """Re-verify a previously broken baseline; clears it on pass, or updates it and returns an error result."""
+        """Verify the untouched tree; clears baseline_broken on pass, or records it and returns an error result."""
         ok, out = fp.verify()
         if ok:
             self._set_baseline_broken(proj, None)
@@ -1642,17 +1642,48 @@ class ForkEngine:
     def _link_trial_path(fp: ForkProject) -> Path:
         return fp.root / STATE / "configure.py.link-trial"
 
+    @staticmethod
+    def _write_preserving_mode(path: Path, data: bytes) -> None:
+        """Atomically replace `path` with `data` while keeping its permission bits (e.g. 0o755 on configure.py)."""
+        tmp = path.with_name(f".{path.name}.restore.tmp")
+        try:
+            tmp.write_bytes(data)
+            try:
+                shutil.copymode(path, tmp)
+            except OSError:
+                pass
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
     @classmethod
     def _restore_link_trial(cls, fp: ForkProject) -> bool:
-        """If an abrupt quit left a link trial's backup behind, restore configure.py from it and remove it."""
+        """If an abrupt quit left a link trial's backup behind, undo only the trial's marks in configure.py
+        (files that were NonMatching in the backup and are linked now go back to NonMatching; everything else
+        stays so edits made after the quit are not lost), then remove the backup."""
         backup = cls._link_trial_path(fp)
         if not backup.is_file():
             return False
         conf = fp.root / "configure.py"
-        data = backup.read_bytes()
-        tmp = conf.with_name(f".{conf.name}.restore.tmp")
-        tmp.write_bytes(data)
-        os.replace(tmp, conf)
+        if not conf.is_file():
+            backup.unlink(missing_ok=True)
+            return False
+        backup_states = fp._states_in(backup.read_text(errors="replace", encoding="utf-8"))
+        current = conf.read_bytes().decode("utf-8", errors="replace")
+        cur_states = fp._states_in(current)
+        spans = sorted(
+            (start, end)
+            for src, (state, start, end) in cur_states.items()
+            if backup_states.get(src, ("",))[0] == "NonMatching"
+            and (state == "Matching" or state.startswith("MatchingFor("))
+        )
+        if not spans:
+            backup.unlink(missing_ok=True)
+            return False
+        restored = current
+        for start, end in reversed(spans):
+            restored = restored[:start] + "NonMatching" + restored[end:]
+        cls._write_preserving_mode(conf, restored.encode("utf-8"))
         backup.unlink(missing_ok=True)
         return True
 
@@ -1685,8 +1716,10 @@ class ForkEngine:
             pass
         return out
 
-    def _link_key(self, fp: ForkProject, src: str, splits_entries: dict[str, list]) -> str:
-        """Fingerprint what decides whether `src` can link: source, unit objects, and its splits entry."""
+    def _link_key(self, fp: ForkProject, src: str, splits_entries: dict[str, list],
+                  ready: list[str]) -> str:
+        """Fingerprint what decides whether `src` can link: source, unit objects, its splits entry, and the ready
+        list (so adding, linking, or dropping another ready file retries candidates that may pair with it)."""
         parts = {
             "src": self._file_stamp(fp.root / src),
             "units": [
@@ -1694,6 +1727,7 @@ class ForkEngine:
                 for u in sorted(fp.units_for(src), key=lambda u: u.name)
             ],
             "splits": splits_entries.get(src),
+            "ready": sorted(ready),
         }
         return hashlib.sha1(json.dumps(parts, sort_keys=True).encode("utf-8")).hexdigest()[:16]
 
@@ -1736,7 +1770,7 @@ class ForkEngine:
                     return err
                 return {"linked": [], "failed": {}}
             splits_entries = self._splits_entries(fp, cfg)
-            keys = {src: self._link_key(fp, src, splits_entries) for src in all_todo}
+            keys = {src: self._link_key(fp, src, splits_entries, all_todo) for src in all_todo}
             prev_keys = cfg.get("link_failed_keys") or {}
             fresh = [src for src in all_todo if prev_keys.get(src) != keys[src]]
             if not fresh:
@@ -1747,13 +1781,9 @@ class ForkEngine:
 
             conf = fp.root / "configure.py"
             raw_original = conf.read_bytes()
-            original = conf.read_text(errors="replace", encoding="utf-8")
-            ok, out = fp.verify()
-            if not ok:
-                why = self._broken_baseline_msg(fp, out)
-                self._set_baseline_broken(proj, why)
-                return {"linked": [], "failed": {}, "error": why}
-            self._set_baseline_broken(proj, None)
+            original = raw_original.decode("utf-8", errors="replace")
+            if err := self._recheck_baseline(proj, fp):
+                return err
 
             backup = self._link_trial_path(fp)
             conf_dirty = False
@@ -1767,7 +1797,7 @@ class ForkEngine:
                     tmp.write_bytes(raw_original)
                     os.replace(tmp, backup)
                     conf_dirty = True
-                conf.write_text(fp.marked_matching(original, sources, cfg.get("version")), encoding="utf-8")
+                conf.write_bytes(fp.marked_matching(original, sources, cfg.get("version")).encode("utf-8"))
                 return fp.verify()
 
             log(f"linking {len(fresh)} finished file(s)")
@@ -1817,9 +1847,7 @@ class ForkEngine:
                 if committed:
                     backup.unlink(missing_ok=True)
                 elif conf_dirty:
-                    tmp_restore = conf.with_name(f".{conf.name}.restore.tmp")
-                    tmp_restore.write_bytes(raw_original)
-                    os.replace(tmp_restore, conf)
+                    self._write_preserving_mode(conf, raw_original)
                     backup.unlink(missing_ok=True)
                     try:
                         fp.verify()
@@ -1911,9 +1939,10 @@ class ForkEngine:
     ) -> None:
         def change(cfg: dict) -> None:
             if linked:
-                # A newly linked file may unblock older failures, so keep only what failed in this round.
+                # A newly linked file may unblock failures from earlier in this round or previous rounds;
+                # keep this round's error texts for file_status, and clear all skip fingerprints.
                 known = dict(failed)
-                known_keys = dict(failed_keys or {})
+                known_keys: dict[str, str] = {}
             else:
                 known = dict(cfg.get("link_failed") or {})
                 known_keys = dict(cfg.get("link_failed_keys") or {})
