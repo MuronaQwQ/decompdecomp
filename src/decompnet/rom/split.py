@@ -423,12 +423,13 @@ def _patch_config(path: Path) -> tuple[str, str, int]:
 def parse_function(path: Path, segment: str, big_endian: bool = True) -> RomFunction | None:
     """One function from a spimdisasm .s file. The 8-digit field is the instruction's bytes in file order."""
     order = "big" if big_endian else "little"
-    name, lines, labels, piece = None, [], set(), False
+    name, lines, labels, piece, shared = None, [], set(), False, False
     for raw in path.read_text(encoding="utf-8").splitlines():
         if name is None:
-            m = _GLABEL.match(raw) or _JLABEL.match(raw)
+            m = _GLABEL.match(raw) or _JLABEL.match(raw) or _DLABEL.match(raw)
             if m:
                 name, piece = m.group(1), raw.lstrip().startswith("jlabel")
+                shared = raw.lstrip().startswith("dlabel")  # another overlay has data at this address
             continue
         m = _INSN.match(raw)
         if m:
@@ -440,6 +441,8 @@ def parse_function(path: Path, segment: str, big_endian: bool = True) -> RomFunc
             labels.add(int(m.group(1).lstrip(".L"), 16))
     if name is None or not lines:
         return None
+    if shared and (not name.startswith("func_") or any(ln.mnemonic == ".word" for ln in lines)):
+        return None  # data here too
     _trim_padding(lines)
     return RomFunction(name, lines[0].vram, lines[0].rom, segment, lines, path, labels, piece)
 
@@ -498,26 +501,24 @@ def merge_switch_cases(functions: list[RomFunction], data: list[DataSymbol], ima
     `jlabel` piece: restore it unless a jump table in its own overlay points at it. Other unclaimed pieces are left
     out, as before. `functions` by address."""
     fmt = ">I" if big_endian else "<I"
-    tables = {
-        (d.name, d.rom - d.vram): {w for (w,) in struct.iter_unpack(fmt, image[d.rom:d.rom + d.size // 4 * 4])}
-        for d in data if d.kind == "jtbl" and d.rom is not None and d.size >= 4
-    }
+    # every case of each overlay, by its ROM-to-address offset: another overlay's label can cut a table in two
     cases: dict[int, set[int]] = {}
-    for (_, offset), entries in tables.items():
-        cases.setdefault(offset, set()).update(entries)
+    for d in data:
+        if d.kind == "jtbl" and d.rom is not None:
+            cases.setdefault(d.rom - d.vram, set()).update(
+                w for (w,) in struct.iter_unpack(fmt, image[d.rom:d.rom + d.size // 4 * 4]))
     names = {fn.name for fn in functions}
     out: list[RomFunction] = []
     # Track the previous function per segment so interleaved overlays at one address still merge their own cases.
-    last: dict[str, tuple[RomFunction, set[int]]] = {}
+    last: dict[str, RomFunction] = {}
     for fn in functions:
-        offset = fn.rom - fn.vram
-        prev, targets = last.get(fn.segment, (None, ()))
-        if prev and fn.vram == prev.vram + prev.size and fn.vram in targets:
+        prev, is_case = last.get(fn.segment), fn.vram in cases.get(fn.rom - fn.vram, ())
+        if prev and fn.vram == prev.vram + prev.size and is_case:
             prev.lines += fn.lines
             prev.labels |= fn.labels | {fn.vram}
             continue
         if fn.piece:
-            if not (fn.segment.startswith("ovl_") and fn.vram not in cases.get(offset, ())):
+            if is_case or not fn.segment.startswith("ovl_"):
                 continue
             # A jump table from another overlay at the same address can turn this real function into a jlabel piece.
             fn.piece, fn.name = False, f"func_{fn.vram:08X}"
@@ -525,10 +526,7 @@ def merge_switch_cases(functions: list[RomFunction], data: list[DataSymbol], ima
                 fn.name = f"{fn.segment}_{fn.name}"
             names.add(fn.name)
         out.append(fn)
-        targets = set()
-        for name in {m for ln in fn.lines for m in re.findall(r"jtbl_[0-9A-Fa-f]{8}", ln.operands)}:
-            targets |= {w for w in tables.get((name, offset), ()) if w > fn.vram}
-        last[fn.segment] = (fn, targets)
+        last[fn.segment] = fn
     return out
 
 

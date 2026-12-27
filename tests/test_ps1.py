@@ -198,6 +198,42 @@ def test_splat_two_overlays_at_one_address_with_jump_tables(tmp_path, ovl_addr, 
         assert main_seg.vram + (main_seg.rom_end - main_seg.rom_start) < ovl_addr
 
 
+def test_splat_two_overlays_at_one_address_with_different_table_lengths(tmp_path):
+    """When two overlays at one code address have jump tables of different lengths (6 and 8 returning cases), the
+    shorter overlay's table label cuts the longer table into two jtbl symbols; merge_switch_cases must still merge
+    all 8 cases into the full 124-byte function instead of dropping the tail after the cut."""
+    from decompnet.rom import Picked, split
+
+    main_code = _overlay(LOAD, 12)
+    main_exe = _exe(main_code.ljust(0x20000, b"\0"), load=LOAD)
+    (tmp_path / "game.exe").write_bytes(main_exe)
+
+    code_at = 0x80040020
+    cases_a = [code_at + 0x1C + 12 * i for i in range(6)]
+    blocks_a = [[0x24020000 | i, 0x03E00008, 0] for i in range(6)]
+    ovl_a, off_a = _switch_overlay(code_at - 4 * 6, cases_a, blocks_a)
+
+    cases_b = [code_at + 0x1C + 12 * i for i in range(8)]
+    blocks_b = [[0x24020000 | i, 0x03E00008, 0] for i in range(8)]
+    ovl_b, off_b = _switch_overlay(code_at - 4 * 8, cases_b, blocks_b)
+
+    picked = Picked("ps", main_exe, "game.exe", {}, False, overlays=[
+        ("a", ovl_a, code_at - 4 * 6, off_a, [(0, "rodata"), (off_a, "c")]),
+        ("b", ovl_b, code_at - 4 * 8, off_b, [(0, "rodata"), (off_b, "c")]),
+    ])
+    res = split.split_rom(tmp_path, "game.exe", PS1, picked, log=lambda *_: None)
+
+    # Confirm splat actually split overlay B's 8-entry table at overlay A's label.
+    b_seg = next(s for s in res.segments if s.name == "ovl_b")
+    b_tables = [s for s in res.data if s.kind == "jtbl" and s.rom is not None and b_seg.rom_start <= s.rom < b_seg.rom_end]
+    assert [(s.name, s.size) for s in b_tables] == [(f"jtbl_{code_at - 32:08X}", 8), (f"jtbl_{code_at - 24:08X}", 24)]
+
+    ovl_a_fns = [(f.vram, f.size, f.piece) for f in res.functions if f.segment == "ovl_a"]
+    ovl_b_fns = [(f.vram, f.size, f.piece) for f in res.functions if f.segment == "ovl_b"]
+    assert ovl_a_fns == [(code_at, 100, False)]
+    assert ovl_b_fns == [(code_at, 124, False)]
+
+
 def test_an_overlay_in_the_programs_trailing_zero_padding_is_kept():
     """A PS-X EXE can end with zero padding running past the start of an overlay's load address. Leaving trailing
     zeros out of the occupied range keeps that overlay while still rejecting one that overlaps non-zero bytes."""

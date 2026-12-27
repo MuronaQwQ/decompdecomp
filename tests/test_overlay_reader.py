@@ -131,3 +131,92 @@ def test_jtbl_asm_reads_callers_overlay_past_truncated_size():
         ".word .L8002000C",
         ".word .L80020010",
     ]
+
+
+def test_jtbl_asm_stops_at_next_table_in_same_function():
+    """Two adjacent switch tables in one function must not run into each other when scanning entries."""
+    import struct
+
+    from decompnet.app.engine.briefs import BriefMixin
+    from decompnet.rom.symbols import Symbol, SymbolTable
+
+    fn_bytes = bytes(0x80)
+    first_words = [0x80020010 + 4 * i for i in range(5)]
+    second_words = [0x80020040 + 4 * i for i in range(6)]
+    seg_bytes = fn_bytes + struct.pack("<11I", *first_words, *second_words) + struct.pack("<I", 0)
+    net = object.__new__(Core)
+    net._roms = {1: (seg_bytes, [Segment("main", 0, len(seg_bytes), 0x80020000)])}
+    net.cfg = lambda proj: {"big_endian": False}
+    net.symbols = lambda pid: SymbolTable([
+        Symbol("jtbl_80020080", 0x80020080, 20, "jtbl"),
+        Symbol("jtbl_80020094", 0x80020094, 24, "jtbl"),
+    ])
+
+    fn = {
+        "vram": 0x80020000,
+        "size": 0x80,
+        "rom_offset": 0,
+        "asm": (
+            "lui $at, %hi(jtbl_80020080)\nlw $t0, %lo(jtbl_80020080)($at)\n"
+            "lui $at, %hi(jtbl_80020094)\nlw $t0, %lo(jtbl_80020094)($at)"
+        ),
+    }
+    assert BriefMixin._jtbl_asm(net, {"id": 1}, fn) == [
+        ".section .rodata",
+        "dlabel jtbl_80020080",
+        *(f".word .L{w:08X}" for w in first_words),
+        "dlabel jtbl_80020094",
+        *(f".word .L{w:08X}" for w in second_words),
+    ]
+
+
+def test_jtbl_asm_skips_unimported_table_covered_by_other_overlays():
+    """When an overlay's jump table wasn't imported and multiple other overlays cover its address, _jtbl_asm
+    skips that table instead of raising NetworkError."""
+    import struct
+
+    from decompnet.app.engine.briefs import BriefMixin
+    from decompnet.rom.symbols import Symbol, SymbolTable
+
+    # Caller's overlay starts at 0x80020000 (code + one imported table at 0x80020040), while its unimported
+    # table sits at 0x8001FFF0 where two other overlays hold different bytes.
+    caller_table = struct.pack("<3I", 0x80020004, 0x80020008, 0x8002000C)
+    caller_seg = bytes(0x40) + caller_table
+    other_a = struct.pack("<4I", 0x80020004, 0x80020008, 0x8002000C, 0x80020010)
+    other_b = struct.pack("<4I", 0x80020010, 0x80020014, 0x80020018, 0x8002001C)
+    rom = caller_seg + other_a + other_b
+    net = object.__new__(Core)
+    net._roms = {1: (rom, [
+        Segment("ovl_caller", 0, len(caller_seg), 0x80020000),
+        Segment("ovl_other_a", len(caller_seg), len(caller_seg) + len(other_a), 0x8001FFF0),
+        Segment("ovl_other_b", len(caller_seg) + len(other_a), len(rom), 0x8001FFF0),
+    ])}
+    net.cfg = lambda proj: {"big_endian": False}
+    net.symbols = lambda pid: SymbolTable([
+        Symbol("jtbl_8001FFF0", 0x8001FFF0, 16, "jtbl"),
+        Symbol("jtbl_80020040", 0x80020040, 12, "jtbl"),
+    ])
+
+    # Confirm the unimported table address really is ambiguous for this caller.
+    fn_only_missing = {
+        "vram": 0x80020000,
+        "size": 0x40,
+        "rom_offset": 0,
+        "asm": "lui $at, %hi(jtbl_8001FFF0)\nlw $t0, %lo(jtbl_8001FFF0)($at)",
+    }
+    with pytest.raises(NetworkError, match="multiple ROM overlays"):
+        net.reader({"id": 1}, fn_only_missing)(0x8001FFF0, 4)
+    assert BriefMixin._jtbl_asm(net, {"id": 1}, fn_only_missing) == [".section .rodata"]
+
+    # When the same function also has an imported table, the unimported one is skipped and the other stays.
+    fn_mixed = {
+        **fn_only_missing,
+        "asm": fn_only_missing["asm"] + "\nlui $at, %hi(jtbl_80020040)\nlw $t0, %lo(jtbl_80020040)($at)",
+    }
+    assert BriefMixin._jtbl_asm(net, {"id": 1}, fn_mixed) == [
+        ".section .rodata",
+        "dlabel jtbl_80020040",
+        ".word .L80020004",
+        ".word .L80020008",
+        ".word .L8002000C",
+    ]

@@ -227,21 +227,19 @@ class BriefMixin:
         # If the table starts inside the caller's own segment, never scan past its end into a longer rival overlay.
         segs = self._rom(proj)[1] if fn["rom_offset"] is not None else ()
         own = [s for s in segs if s.contains(lo, fn["size"]) and s.rom_start + lo - s.vram == fn["rom_offset"]]
-        for m in sorted(set(re.findall(r"jtbl_([0-9A-F]{8})", fn["asm"]))):
-            addr = int(m, 16)
+        starts = {int(m, 16) for m in re.findall(r"jtbl_([0-9A-F]{8})", fn["asm"])}
+        for addr in sorted(starts):
             limit = next((s for s in own if s.contains(addr, 4)), None)
             words = []
             for i in range(MAX_JTBL_ENTRIES):
                 at = addr + 4 * i
-                if limit is not None and not limit.contains(at, 4):
-                    break
+                if i and at in starts or limit is not None and not limit.contains(at, 4):
+                    break  # (the function's next table, or the end of its overlay)
                 try:
                     raw = read(at, 4)
                 except NetworkError:
-                    # Stepping past the end of the caller's overlay can hit another overlay at the same addresses.
-                    if words:
-                        break
-                    raise
+                    # only other overlays have bytes there: a draft without this table
+                    break
                 if not raw or len(raw) < 4:
                     break
                 (w,) = struct.unpack(fmt, raw)

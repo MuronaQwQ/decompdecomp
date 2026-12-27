@@ -285,3 +285,50 @@ def test_a_disc_with_an_overlay_imports_both(tmp_path, exe):
     rows = net.store.all("SELECT name, vram FROM functions WHERE project_id=?", net.project_row(slug)["id"])
     in_overlay = [r for r in rows if OVERLAY_AT <= r["vram"] < OVERLAY_AT + 0x1000]
     assert len(in_overlay) == 40 and len(rows) > 40  # the program's functions and the overlay's
+
+
+def test_parse_function_keeps_dlabel_func_with_instructions(tmp_path):
+    """When another overlay has data at the same address, splat can emit a real function with `dlabel func_...`.
+    parse_function keeps it when it contains real instructions instead of skipping ahead to an internal label."""
+    asm = tmp_path / "func_80100AC8.s"
+    asm.write_text(
+        "nonmatching func_80100AC8, 0x10\n\n"
+        "dlabel func_80100AC8\n"
+        "    /* 10AC8 80100AC8 01000224 */  addiu      $v0, $zero, 0x1\n"
+        "  jlabel .L80100ACC\n"
+        "    /* 10ACC 80100ACC 0800E003 */  jr         $ra\n"
+        "    /* 10AD0 80100AD0 00000000 */   nop\n"
+        "endlabel func_80100AC8\n",
+        encoding="utf-8",
+    )
+    fn = split.parse_function(asm, "ovl_area", big_endian=False)
+    assert fn is not None
+    assert (fn.name, fn.vram, fn.rom, fn.size, fn.piece) == ("func_80100AC8", 0x80100AC8, 0x10AC8, 12, False)
+    assert fn.labels == {0x80100ACC}
+
+
+def test_parse_function_drops_dlabel_data_with_jlabel(tmp_path):
+    """A `dlabel` data file in nonmatchings containing a `jlabel` (either a non-func data symbol or `.word` lines)
+    must be rejected so data blocks are never imported as functions."""
+    data_file = tmp_path / "D_80102000.s"
+    data_file.write_text(
+        "dlabel D_80102000\n"
+        "    /* 12000 80102000 12345678 */  .word 0x78563412\n"
+        "  jlabel func_80102004\n"
+        "    /* 12004 80102004 00000000 */  .word 0x00000000\n"
+        "enddlabel D_80102000\n",
+        encoding="utf-8",
+    )
+    assert split.parse_function(data_file, "ovl_area", big_endian=False) is None
+
+    # Even if another overlay's function name collided with the data start, `.word` lines mark it as data.
+    collided = tmp_path / "func_80102100.s"
+    collided.write_text(
+        "dlabel func_80102100\n"
+        "    /* 12100 80102100 12345678 */  .word 0x78563412\n"
+        "  jlabel func_80102104\n"
+        "    /* 12104 80102104 00000000 */  .word 0x00000000\n"
+        "enddlabel func_80102100\n",
+        encoding="utf-8",
+    )
+    assert split.parse_function(collided, "ovl_area", big_endian=False) is None
